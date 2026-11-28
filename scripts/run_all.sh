@@ -68,8 +68,10 @@ episodes () {   # out_dir n seed conditions [extra run_pilot.py args...]
   echo "[$(ts)] finished $out in $(( SECONDS - t0 ))s"
 }
 
-exclude_dev () {   # prints the --exclude-from arguments, if a dev split exists
-  if [ -s "$RUN/dev/selection.jsonl" ]; then echo "--exclude-from $RUN/dev/selection.jsonl"; fi
+exclude_dev () {   # prints the --exclude-from arguments for every dev run so far
+  local f files=()
+  for f in "$RUN"/dev*/selection.jsonl; do [ -s "$f" ] && files+=("$f"); done
+  if [ ${#files[@]} -gt 0 ]; then echo "--exclude-from ${files[*]}"; fi
 }
 
 report () {   # the summary is printed too, so it is readable from the job log
@@ -93,13 +95,17 @@ case "$PHASE" in
     "$PY" scripts/selfcheck.py "$RUNS_DIR/_oracle" --data-dir "$DATA_DIR"
     ;;
   dev)
+    if [ -d "$RUN/dev" ]; then          # a dry run always starts fresh; the previous one is kept aside
+      old="$RUN/dev_prev_$(date +%m%d_%H%M)"; mv "$RUN/dev" "$old"; echo "[dev] previous dry run moved to $old"
+    fi
     start_llm
     episodes "$RUN/dev" "$N_DEV" "$DEV_SEED" "$CONDITIONS"
     "$PY" scripts/analyze.py "$RUN/dev"
     echo "[dev] saved: $RUN/dev/summary.md   <- read section 2 (compliance) first"
-    for c in 2p 3 G; do          # one transcript per key condition, straight into the log
-      "$PY" scripts/show.py "$RUN/dev" --condition "$c" --limit 1 --chars 700 || true
-    done
+    # transcripts straight into the log: failures in 2 and 3, and runs that hit the tool budget
+    "$PY" scripts/show.py "$RUN/dev" --condition 2 --wrong --limit 1 --chars 600 || true
+    "$PY" scripts/show.py "$RUN/dev" --condition 3 --wrong --limit 2 --chars 600 || true
+    "$PY" scripts/show.py "$RUN/dev" --finish budget --limit 1 --chars 400 || true
     echo "[dev] more transcripts:  $PY scripts/show.py $RUN/dev --condition 3 --wrong --limit 5"
     ;;
   mini)

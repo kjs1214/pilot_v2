@@ -3,13 +3,16 @@
 Each rung changes exactly one thing relative to the previous one:
   0  : full KB (filter / upper bound)          KB lookup only
   1  : as-is (incomplete KB)                   KB lookup only
-  2  : + search                                + passage search
-  2p : + name the gap first                    + "<missing> before the first search"
+  2  : + search                                + passage search and read
+  2p : + name the gap                          + "<missing> with every search for a KB gap"
   3  : + write back (verified)                 + kb_add with a cited passage
   3h : + oracle hint                           + "the KB is missing (s | r | ?)"
   G  : generation fill (GoG-style, side branch) KB lookup + kb_add from own knowledge, no search
 """
 from __future__ import annotations
+
+# Bump whenever a prompt or tool description changes; recorded with every episode.
+PROMPT_VERSION = "v2"
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -27,7 +30,8 @@ TOOL_DOCS = {
     "kb_lookup": 'kb_lookup: list every triple whose subject is the entity. '
                  'args: {"entity": "<name>"}',
     "search": 'search: keyword (BM25) search over Wikipedia passages; returns the top 5 '
-              'passages with ids like P123. args: {"query": "<text>"}',
+              'passages with ids like P123 (long passages are cut). args: {"query": "<text>"}',
+    "read": 'read: the full text of a passage from your search results. args: {"passage_id": "P123"}',
     "kb_add_verified": 'kb_add: add a triple to the KB. It is accepted only if the cited passage '
                        'mentions both the subject and the object. '
                        'args: {"subject": "...", "relation": "...", "object": "...", "passage_id": "P123"}',
@@ -35,25 +39,29 @@ TOOL_DOCS = {
                         'args: {"subject": "...", "relation": "...", "object": "..."}',
 }
 
+_SEARCH = ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, search the "
+           "passages. If a search does not give you what you need, try another query or read a "
+           "passage in full; answer \"unknown\" only after you have tried.")
+_GAP = (" Whenever you search because the KB lacks a fact, state that missing fact in the same "
+        "message as <missing>subject | relation | ?</missing>.")
+_WRITE = (" When a passage gives you the missing fact, add it to the KB with kb_add (cite the passage "
+          "id) before using it, then continue from the KB. Do not answer from a passage directly.")
+
 RULES = {
     "0": "Use the KB to answer.",
     "1": "Use the KB to answer.",
-    "2": "The KB may be incomplete. If it lacks something you need, use search.",
-    "2p": ("The KB may be incomplete. If it lacks something you need, use search. "
-           "Before your first search, state the missing KB fact in the same message as "
-           "<missing>subject | relation | ?</missing>."),
-    "3": ("The KB may be incomplete. If it lacks something you need, use search. "
-          "Before your first search, state the missing KB fact in the same message as "
-          "<missing>subject | relation | ?</missing>. When a passage gives you the missing "
-          "fact, add it with kb_add (cite the passage id), then continue from the KB."),
-    "G": ("The KB may be incomplete. If it lacks something you need, state the missing KB "
-          "fact as <missing>subject | relation | ?</missing>, fill it from your own knowledge "
-          "with kb_add, then continue from the KB."),
+    "2": _SEARCH,
+    "2p": _SEARCH + _GAP,
+    "3": _SEARCH + _GAP + _WRITE,
+    "G": ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, state it as "
+          "<missing>subject | relation | ?</missing> in the same message as a kb_add that fills it "
+          "from your own knowledge, then continue from the KB. Do not answer from memory directly."),
 }
 RULES["3h"] = RULES["3"]
 
 FORMAT = (
-    "Each turn, think briefly, then end your message with exactly one of:\n"
+    "Each turn, think briefly, then end your message with exactly one of these, "
+    "including the closing tag:\n"
     '<action>{"tool": "<tool name>", "args": {...}}</action>\n'
     "<answer>short answer</answer>\n"
     "Triples are written as subject | relation | object. "
@@ -66,7 +74,7 @@ def tools_for(condition: str) -> list[str]:
     c = CONDITIONS[condition]
     names = ["kb_lookup"]
     if c["search"]:
-        names.append("search")
+        names += ["search", "read"]
     if c["add"] == "verified":
         names.append("kb_add_verified")
     elif c["add"] == "generated":

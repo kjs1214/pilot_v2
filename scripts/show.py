@@ -20,6 +20,7 @@ def main():
     ap.add_argument("--rmode")
     ap.add_argument("--condition")
     ap.add_argument("--wrong", action="store_true", help="only episodes judged wrong")
+    ap.add_argument("--finish", help="only episodes that ended this way: answer, budget, format, context")
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--chars", type=int, default=900)
     a = ap.parse_args()
@@ -33,14 +34,17 @@ def main():
             continue
         if a.condition and e["condition"] != a.condition:
             continue
-        ok = e["em"] > 0 or e["contains"] > 0
+        if a.finish and e.get("finish") != a.finish:
+            continue
+        ok = e["em"] > 0 or e["contains"] > 0 or e.get("alias", 0) > 0
         if a.wrong and ok:
             continue
         print("=" * 100)
         print(f"{e['key']}  cond={e['condition']}  K={'+' if e.get('k_known') else '-'}  "
-              f"pred={e['prediction']!r}  gold={e['gold']!r}  {'OK' if ok else 'WRONG'}")
+              f"finish={e.get('finish')}  pred={e['prediction']!r}  gold={e['gold']!r}  {'OK' if ok else 'WRONG'}")
         print(f"gap={' | '.join(e['gap'])} | ?   fill={e['gold_fill']!r}   "
-              f"stated={e['missing_statements'][:1]}  saw_source={e['saw_source']}")
+              f"acted on={e.get('gap_statement')!r} ({'right' if e.get('gap_detected') else 'wrong/none'})  "
+              f"saw value={e['saw_source']}")
         for w in e["writes"]:
             print(f"  write: {w['subject']} | {w['relation']} | {w['object']}  "
                   f"accepted={w['accepted']} on_gap={w.get('on_gap')} correct={w.get('correct')}")

@@ -95,7 +95,10 @@ def main():
 
     L, rows = [], []
     model = eps[0].get("model", "?")
-    L.append(f"# Summary — {os.path.basename(os.path.normpath(args.run_dir))} ({model})\n")
+    versions = sorted({str(e.get("prompt_version", "v1")) for e in eps})
+    L.append(f"# Summary — {os.path.basename(os.path.normpath(args.run_dir))} ({model}, prompts {', '.join(versions)})\n")
+    if len(versions) > 1:
+        L.append("**WARNING: episodes from different prompt versions are mixed in this directory.**\n")
 
     # ---------------------------------------------------------------- 1 selection
     sel = read_jsonl(os.path.join(args.run_dir, "selection.jsonl"))
@@ -117,9 +120,9 @@ def main():
 
     # ---------------------------------------------------------------- 2 compliance
     L.append("\n## 2. Compliance (%) — does the model do what the condition asks?\n")
-    L.append("| cond | n | finish: answer | budget | format | context | format errors / ep | "
-             "`<missing>` written | searched | kb_add tried | kb_add tried after seeing source | unknown |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| cond | n | finish: answer | budget | format | context | format errors / ep | unclosed tags / ep | "
+             "`<missing>` written | searched | read | kb_add tried | kb_add tried after seeing source | unknown |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for c in conds:
         xs = by[("*", c)]
         fin = Counter(e["finish"] for e in xs)
@@ -129,8 +132,10 @@ def main():
             f"| {c} | {len(xs)} | {pct(fin['answer'] / len(xs))} | {pct(fin['budget'] / len(xs))} | "
             f"{pct(fin['format'] / len(xs))} | {pct(fin['context'] / len(xs))} | "
             f"{mean(e['format_errors'] for e in xs):.2f} | "
+            f"{mean(e.get('lenient_parses', 0) for e in xs):.2f} | "
             f"{pct(mean(e['gap_stated'] for e in xs)) if spec['gap'] else 'n/a'} | "
             f"{pct(mean(e['calls'].get('search', 0) > 0 for e in xs)) if spec['search'] else 'n/a'} | "
+            f"{pct(mean(e['calls'].get('read', 0) > 0 for e in xs)) if spec['search'] else 'n/a'} | "
             f"{pct(mean(len(e['writes']) > 0 for e in xs)) if spec['add'] else 'n/a'} | "
             f"{pct(mean(len(e['writes']) > 0 for e in seen)) if spec['add'] == 'verified' and seen else 'n/a'} | "
             f"{pct(mean(e['unknown'] for e in xs))} |")
@@ -199,7 +204,7 @@ def main():
 
     # ---------------------------------------------------------------- 6 process
     L.append("\n## 6. Process (%) — calls are means\n")
-    L.append("| gap | R | cond | calls | saw source passage | wrong although source seen | "
+    L.append("| gap | R | cond | calls | saw the missing value in a passage | wrong although seen | "
              "gap named correctly | wrote correct fact | wrote wrong fact on the gap |")
     L.append("|---|---|---|---|---|---|---|---|---|")
     for v, rm in groups:

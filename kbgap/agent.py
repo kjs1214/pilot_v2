@@ -13,7 +13,7 @@ from collections import Counter
 
 from .errors import ContextOverflow
 from .kb import KnowledgeBase, fmt
-from .prompts import CONDITIONS, system_prompt, tools_for
+from .prompts import CONDITIONS, PROMPT_VERSION, system_prompt, tools_for
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
                    strip_paren)
@@ -25,31 +25,92 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 PID_RE = re.compile(r"(\d+)")
 
 MAX_FORMAT_ERRORS = 2
-PASSAGE_CHARS = 700
+PASSAGE_CHARS = 700      # search results show this much of each passage
+READ_CHARS = 4000        # `read` shows this much (covers >99% of passages)
 
 
 # ---------------------------------------------------------------- parsing
+def json_object_at(s: str, start: int):
+    """The balanced {...} that starts at s[start] (string-aware), or None."""
+    if start < 0 or start >= len(s) or s[start] != "{":
+        return None
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(s)):
+        ch = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[start:i + 1]
+    return None
+
+
+def _missing_statements(body: str) -> list[str]:
+    """<missing>...</missing>, also when the closing tag is left out (then up to the next tag or line end)."""
+    out = []
+    for m in re.finditer(r"<missing>", body):
+        rest = body[m.end():]
+        close = rest.find("</missing>")
+        cut = [i for i in (close, rest.find("<"), rest.find("\n")) if i >= 0]
+        stmt = rest[:min(cut)] if cut else rest
+        if stmt.strip():
+            out.append(stmt.strip())
+    return out
+
+
 def parse_turn(text: str):
-    """Return (kind, payload, missing_statements). kind in {action, answer, none}."""
+    """Return (kind, payload, missing_statements, lenient).
+
+    kind in {action, answer, none}. lenient=True when a tag was opened but not closed and the
+    payload was recovered anyway (models often drop the closing </action>); counted, not penalized.
+    """
     body = THINK_RE.sub("", text or "")
-    missing = [m.strip() for m in MISSING_RE.findall(body)]
+    missing = _missing_statements(body)
     a, b = ACTION_RE.search(body), ANSWER_RE.search(body)
     if a and (not b or a.start() < b.start()):
-        return "action", a.group(1).strip(), missing
+        return "action", a.group(1).strip(), missing, False
     if b:
-        return "answer", b.group(1).strip(), missing
-    return "none", None, missing
+        return "answer", b.group(1).strip(), missing, False
+    ia, ib = body.find("<action>"), body.find("<answer>")
+    if ia >= 0 and (ib < 0 or ia < ib):
+        obj = json_object_at(body, body.find("{", ia))
+        if obj:
+            return "action", obj, missing, True
+        rest = body[ia + len("<action>"):].strip()
+        if rest:
+            return "action", rest.splitlines()[0].strip(), missing, True
+    if ib >= 0:
+        rest = body[ib + len("<answer>"):].strip()
+        if rest:
+            return "answer", rest.splitlines()[0].strip(), missing, True
+    return "none", None, missing, False
 
 
 def parse_action(raw: str):
     obj = None
-    try:
-        obj = json.loads(raw)
-    except Exception:
+    for candidate in (raw, json_object_at(raw, raw.find("{"))):
+        if not candidate:
+            continue
         try:
-            obj = ast.literal_eval(raw)
+            obj = json.loads(candidate)
         except Exception:
-            obj = None
+            try:
+                obj = ast.literal_eval(candidate)
+            except Exception:
+                obj = None
+        if isinstance(obj, dict):
+            break
     if isinstance(obj, dict):
         name = obj.get("tool") or obj.get("name")
         args = obj.get("args") or obj.get("arguments") or {}
@@ -162,7 +223,9 @@ class Episode:
         self.meta = meta
         self.calls = Counter()
         self.writes: list[dict] = []
-        self.saw_source = False
+        self.saw_source = False          # a passage stating the deleted fact was shown WITH the value visible
+        self.shown: set[int] = set()     # passages the agent has seen in search results (read is limited to these)
+        self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
 
     # -- tools
     def run_tool(self, name: str, args: dict) -> str:
@@ -173,11 +236,32 @@ class Episode:
                                              exclude=self.blocked)
             if not hits:
                 return "No passages found."
-            self.saw_source |= any(h["id"] in self.source for h in hits)
-            return "\n\n".join(f"[P{h['id']}] {doc_string(h)[:PASSAGE_CHARS]}" for h in hits)
+            blocks = []
+            for h in hits:
+                text = doc_string(h)
+                shown = text[:PASSAGE_CHARS]
+                if len(text) > PASSAGE_CHARS:
+                    shown += f" ... [cut; read P{h['id']} for the rest]"
+                self.shown.add(h["id"])
+                self._note_source(h["id"], shown)
+                blocks.append(f"[P{h['id']}] {shown}")
+            return "\n\n".join(blocks)
+        if name == "read" and "read" in self.tools:
+            m = PID_RE.search(first_arg(args, "passage_id", "passage", "id", "_"))
+            pid = int(m.group(1)) if m else None
+            if pid is None or pid not in self.shown:
+                return "Error: read takes the id of a passage from your search results, e.g. P123."
+            text = doc_string(self.search_engine.docs[pid])[:READ_CHARS]
+            self._note_source(pid, text)
+            return f"[P{pid}] {text}"
         if name == "kb_add" and ({"kb_add_verified", "kb_add_generated"} & self.tools):
             return self.kb_add(args)
         return f'Error: tool "{name}" is not available.'
+
+    def _note_source(self, pid: int, shown_text: str):
+        if pid in self.source and not self.saw_source:
+            t = norm(shown_text)
+            self.saw_source = any(f in t for f in self.fill_forms)
 
     def kb_add(self, args: dict) -> str:
         s = first_arg(args, "subject")
@@ -192,7 +276,7 @@ class Episode:
             m = PID_RE.search(str(args.get("passage_id") or args.get("passage") or args.get("doc_id") or ""))
             pid = int(m.group(1)) if m else None
             rec["passage_id"] = pid
-            if pid is None or pid >= len(self.search_engine.docs) or pid in self.blocked:
+            if pid is None or pid >= len(self.search_engine.docs) or pid in self.blocked or pid not in self.shown:
                 rec["message"] = "no_passage"
                 self.writes.append(rec)
                 return "Rejected: cite a valid passage id (e.g. P123) from your search results."
@@ -219,7 +303,8 @@ class Episode:
             {"role": "user", "content": f"Question: {inst.question}"},
         ]
         missing_stmts: list[str] = []
-        fmt_errors, consecutive_fmt = 0, 0
+        gap_events: list[tuple] = []      # (statements in this turn, tool called in this turn)
+        fmt_errors, consecutive_fmt, lenient = 0, 0, 0
         prediction, finish = "unknown", "budget"
         n_tool = 0
         while True:
@@ -229,8 +314,9 @@ class Episode:
                 finish = "context"
                 break
             messages.append({"role": "assistant", "content": out})
-            kind, payload, miss = parse_turn(out)
+            kind, payload, miss, was_lenient = parse_turn(out)
             missing_stmts += miss
+            lenient += int(was_lenient)
             if kind == "answer":
                 prediction, finish = payload, "answer"
                 break
@@ -254,26 +340,44 @@ class Episode:
                     finish = "context"
                     break
                 messages.append({"role": "assistant", "content": final})
-                k2, p2, m2 = parse_turn(final)
+                k2, p2, m2, l2 = parse_turn(final)
                 missing_stmts += m2
+                lenient += int(l2)
                 prediction = p2 if k2 == "answer" else "unknown"
                 finish = "budget"
                 break
             name, args = parse_action(payload)
             name = (name or "").strip()
+            gap_events.append((miss, name))
             n_tool += 1
             self.calls[name or "invalid"] += 1
             obs = self.run_tool(name, args) if name else "Error: could not parse the action JSON."
             messages.append({"role": "user", "content": "Observation:\n" + obs})
         return self.record(prediction, finish, n_tool, fmt_errors, missing_stmts,
-                           messages if save_messages else None)
+                           messages if save_messages else None, gap_events, lenient)
 
     # -- scoring
-    def record(self, pred, finish, n_tool, fmt_errors, missing_stmts, messages):
+    def gap_statement(self, gap_events):
+        """The <missing> statement the agent acted on: the one stated with (or last before) its first
+        search - or its first kb_add in condition G. Statements made before looking at the KB are
+        guesses from the question and are superseded by later ones."""
+        trigger = "kb_add" if CONDITIONS[self.cond]["add"] == "generated" else "search"
+        last = None
+        for stmts, tool in gap_events:
+            if stmts:
+                last = stmts[-1]
+            if tool == trigger:
+                return last
+        return last
+
+    def matches_gap(self, stmt) -> bool:
+        s_, r_ = parse_missing(stmt) if stmt else (None, None)
+        return bool(s_ and subject_match(self.kb, s_, self.inst) and r_ and relation_match(r_, self.inst.gap_relation))
+
+    def record(self, pred, finish, n_tool, fmt_errors, missing_stmts, messages, gap_events=(), lenient=0):
         inst = self.inst
-        gap_s, gap_r = (parse_missing(missing_stmts[0]) if missing_stmts else (None, None))
-        detect = bool(gap_s and subject_match(self.kb, gap_s, inst)
-                      and gap_r and relation_match(gap_r, inst.gap_relation))
+        acted_on = self.gap_statement(gap_events) or (missing_stmts[-1] if missing_stmts else None)
+        detect = self.matches_gap(acted_on)
         for w in self.writes:
             w["on_gap"] = bool(subject_match(self.kb, w["subject"], inst)
                                and relation_match(w["relation"], inst.gap_relation))
@@ -292,7 +396,9 @@ class Episode:
             "gap": [inst.gap_subject, inst.gap_relation], "gold_fill": inst.gold_fill,
             "fact_hop": inst.fact_hop, "subj_freq": inst.subj_freq, "fill_freq": inst.fill_freq,
             "missing_statements": missing_stmts, "gap_stated": bool(missing_stmts),
-            "gap_detected": detect,
+            "gap_statement": acted_on, "gap_detected": detect,
+            "gap_detected_any": any(self.matches_gap(x) for x in missing_stmts),
+            "lenient_parses": lenient, "prompt_version": PROMPT_VERSION,
             "writes": self.writes,
             "n_writes_accepted": len(acc),
             "write_correct": any(w["correct"] for w in acc),

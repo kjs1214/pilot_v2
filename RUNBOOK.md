@@ -57,7 +57,7 @@ vesslctl job logs <job slug> --follow
 
 | 볼 것 | 문제 신호 |
 |---|---|
-| `finish: format`, `format errors / ep` | 형식을 못 지킴 |
+| `finish: format`, `format errors / ep` | 형식을 못 지킴 (닫는 태그를 빠뜨린 건 복구해서 `unclosed tags / ep`에만 센다) |
 | `<missing> written` (2p, 3, 3h, G) | 빈칸을 안 적음 → 알아채기를 잴 수 없음 |
 | `kb_add tried after seeing source` (3, 3h) | 낮으면 (3)이 사실상 (2) |
 | `finish: budget`, `context` | 헤매거나 대화가 너무 길어짐 |
@@ -69,7 +69,8 @@ cd /root/kbgap && source scripts/env.sh
 python scripts/show.py runs/qwen3-32b/dev --condition 3 --wrong --limit 5
 ```
 
-프롬프트를 고쳐야 하면 `kbgap/prompts.py`를 고쳐 push하고, 볼륨에서 `rm -rf /root/kbgap/runs/qwen3-32b/dev` 뒤 dev를 다시 돌린다.
+프롬프트를 고쳐야 하면 `kbgap/prompts.py`를 고치고 `PROMPT_VERSION`을 올려 push한 뒤 dev를 다시 돌린다.
+dev는 매번 새로 시작하고, 이전 시운전은 `runs/<TAG>/dev_prev_<시각>`으로 옮겨 둔다(요약 첫 줄에 프롬프트 버전이 찍힌다).
 **dev가 통과하면 프롬프트를 고정한다.** 이후 단계의 문항으로 프롬프트를 손보지 않는다.
 dev에 쓴 문항은 mini·pilot에서 자동으로 제외된다.
 
