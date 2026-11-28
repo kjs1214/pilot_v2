@@ -167,7 +167,7 @@ REL_SYNONYMS = {
     "producer": {"produced by"},
     "publisher": {"published by"},
     "creator": {"created by"},
-    "educated at": {"education", "alma mater", "studied at"},
+    "educated at": {"education", "alma mater", "studied at", "graduated from", "graduated", "school"},
     "employer": {"employed by", "works for", "worked for"},
     "award received": {"award", "awards", "prize"},
     "occupation": {"profession", "job"},
@@ -180,12 +180,23 @@ def _key(s: str) -> str:
     return " ".join(_PUNCT_RE.sub(" ", norm(strip_paren(s or ""))).split())
 
 
+def _contains_words(longer: list[str], shorter: list[str]) -> bool:
+    n = len(shorter)
+    return n > 0 and any(longer[i:i + n] == shorter for i in range(len(longer) - n + 1))
+
+
 def subject_match(kb: KnowledgeBase, said: str, inst) -> bool:
     if not said:
         return False
     if inst.gap_subject in kb.resolve(said):
         return True
-    return _key(said) in {_key(inst.gap_subject), _key(inst.gap_title)}
+    a = _key(said)
+    golds = {_key(inst.gap_subject), _key(inst.gap_title)}
+    if a in golds:
+        return True
+    # "Emperor Claudius" names "Claudius": one name contained word-for-word in the other
+    aw = a.split()
+    return any(g and (_contains_words(aw, g.split()) or _contains_words(g.split(), aw)) for g in golds)
 
 
 def relation_match(said: str, gold: str) -> bool:
@@ -205,10 +216,26 @@ def value_match(kb: KnowledgeBase, said: str, gold: str) -> bool:
     return gold in kb.resolve(said)      # same entity under its other name (page title vs KB label)
 
 
+# ---------------------------------------------------------------- retrievability covariate
+def naive_rank(search: BM25Search, inst, blocked=frozenset(), k: int = 50):
+    """Rank (1-based) of the first passage stating the deleted fact for the plain query
+    "<subject> <relation>", or None if it is not in the top k (or blocked, R-).
+    A property of the instance, not of the agent: it lets the analysis separate "this gap type is
+    hard" from "this gap type's source passages are hard to find with BM25"."""
+    src = set(inst.source_docs) - set(blocked)
+    if not src:
+        return None
+    q = f"{strip_paren(inst.gap_title)} {inst.gap_relation}"
+    for rank, d in enumerate(search.search(q, k=k, exclude=blocked), start=1):
+        if d["id"] in src:
+            return rank
+    return None
+
+
 # ---------------------------------------------------------------- episode
 class Episode:
     def __init__(self, llm, kb: KnowledgeBase, search: BM25Search, inst, condition: str,
-                 max_tool_calls: int = 10, meta=None):
+                 max_tool_calls: int = 15, meta=None):
         self.llm, self.kb, self.search_engine = llm, kb, search
         self.inst, self.cond = inst, condition
         c = CONDITIONS[condition]
@@ -225,6 +252,10 @@ class Episode:
         self.writes: list[dict] = []
         self.saw_source = False          # a passage stating the deleted fact was shown WITH the value visible
         self.shown: set[int] = set()     # passages the agent has seen in search results (read is limited to these)
+        self.queries: set[str] = set()
+        self.reads: set[int] = set()
+        self.repeats = 0                 # identical search or read issued again
+        self.naive_rank = naive_rank(search, inst, self.blocked)
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
 
     # -- tools
@@ -232,8 +263,13 @@ class Episode:
         if name == "kb_lookup":
             return self.view.lookup(first_arg(args, "entity", "name", "subject", "_"))
         if name == "search" and "search" in self.tools:
-            hits = self.search_engine.search(first_arg(args, "query", "q", "_"), k=5,
-                                             exclude=self.blocked)
+            query = first_arg(args, "query", "q", "_")
+            if norm(query) in self.queries:
+                self.repeats += 1
+                return ("You already ran this exact search; its results are above. "
+                        "Try different words, or read a passage in full.")
+            self.queries.add(norm(query))
+            hits = self.search_engine.search(query, k=5, exclude=self.blocked)
             if not hits:
                 return "No passages found."
             blocks = []
@@ -251,6 +287,10 @@ class Episode:
             pid = int(m.group(1)) if m else None
             if pid is None or pid not in self.shown:
                 return "Error: read takes the id of a passage from your search results, e.g. P123."
+            if pid in self.reads:
+                self.repeats += 1
+                return f"You already read P{pid}; its full text is above."
+            self.reads.add(pid)
             text = doc_string(self.search_engine.docs[pid])[:READ_CHARS]
             self._note_source(pid, text)
             return f"[P{pid}] {text}"
@@ -399,6 +439,7 @@ class Episode:
             "gap_statement": acted_on, "gap_detected": detect,
             "gap_detected_any": any(self.matches_gap(x) for x in missing_stmts),
             "lenient_parses": lenient, "prompt_version": PROMPT_VERSION,
+            "repeats": self.repeats, "naive_rank": self.naive_rank,
             "writes": self.writes,
             "n_writes_accepted": len(acc),
             "write_correct": any(w["correct"] for w in acc),

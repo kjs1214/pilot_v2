@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -40,12 +40,13 @@ TOOL_DOCS = {
 }
 
 _SEARCH = ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, search the "
-           "passages. If a search does not give you what you need, try another query or read a "
+           "passages. If a search does not give you what you need, try different words or read a "
            "passage in full; answer \"unknown\" only after you have tried.")
 _GAP = (" Whenever you search because the KB lacks a fact, state that missing fact in the same "
         "message as <missing>subject | relation | ?</missing>.")
-_WRITE = (" When a passage gives you the missing fact, add it to the KB with kb_add (cite the passage "
-          "id) before using it, then continue from the KB. Do not answer from a passage directly.")
+_WRITE = (" When a passage gives you a missing fact, add it to the KB with kb_add (cite the passage "
+          "id), then continue from the KB. Answer only from facts that are in the KB: a fact you found "
+          "in a passage must be added with kb_add before you use it, including the final one.")
 
 RULES = {
     "0": "Use the KB to answer.",
@@ -55,7 +56,8 @@ RULES = {
     "3": _SEARCH + _GAP + _WRITE,
     "G": ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, state it as "
           "<missing>subject | relation | ?</missing> in the same message as a kb_add that fills it "
-          "from your own knowledge, then continue from the KB. Do not answer from memory directly."),
+          "from your own knowledge, then continue from the KB. Answer only from facts that are in the "
+          "KB: a fact from your own knowledge must be added with kb_add before you use it."),
 }
 RULES["3h"] = RULES["3"]
 

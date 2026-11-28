@@ -14,7 +14,8 @@ Tables
   5 Interaction    H1: does the effect of a ladder step differ between gap types? (difference in differences)
   6 Process        where it fails: not found vs found-but-unused, gap named correctly, writes right/wrong
   7 K vs popularity  is "model knows the fact" confounded with how often the entity is mentioned?
-  8 Noise floor    disagreement between two identical runs (only with --repeat-dir)
+  8 Retrievability  is a gap type hard, or only its source passages hard to find with BM25?
+  9 Noise floor    disagreement between two identical runs (only with --repeat-dir)
 """
 import argparse
 import csv
@@ -121,8 +122,9 @@ def main():
     # ---------------------------------------------------------------- 2 compliance
     L.append("\n## 2. Compliance (%) — does the model do what the condition asks?\n")
     L.append("| cond | n | finish: answer | budget | format | context | format errors / ep | unclosed tags / ep | "
-             "`<missing>` written | searched | read | kb_add tried | kb_add tried after seeing source | unknown |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+             "repeated search/read / ep | `<missing>` written | searched | read | kb_add tried | "
+             "kb_add tried after seeing source | unknown |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for c in conds:
         xs = by[("*", c)]
         fin = Counter(e["finish"] for e in xs)
@@ -133,6 +135,7 @@ def main():
             f"{pct(fin['format'] / len(xs))} | {pct(fin['context'] / len(xs))} | "
             f"{mean(e['format_errors'] for e in xs):.2f} | "
             f"{mean(e.get('lenient_parses', 0) for e in xs):.2f} | "
+            f"{mean(e.get('repeats', 0) for e in xs):.2f} | "
             f"{pct(mean(e['gap_stated'] for e in xs)) if spec['gap'] else 'n/a'} | "
             f"{pct(mean(e['calls'].get('search', 0) > 0 for e in xs)) if spec['search'] else 'n/a'} | "
             f"{pct(mean(e['calls'].get('read', 0) > 0 for e in xs)) if spec['search'] else 'n/a'} | "
@@ -249,10 +252,30 @@ def main():
             xs = [f for f in facts.values() if fn(f[1])]
             L.append(f"| {name} | {len(xs)} | {pct(mean(f[0] for f in xs))} |")
 
-    # ---------------------------------------------------------------- 8 noise floor
+    # ---------------------------------------------------------------- 8 retrievability
+    if any("naive_rank" in e for e in eps):
+        def bucket(r):
+            return "top 5" if r is not None and r <= 5 else ("6-50" if r is not None else "not in top 50")
+        L.append("\n## 8. Is a gap type hard, or are its source passages hard to find?\n")
+        L.append("Rank of the passage stating the deleted fact for the plain query \"<subject> <relation>\" "
+                 "(a property of the instance, not of the agent). Accuracy (%) within each bucket.\n")
+        show_c = [c for c in ("2", "3", "3h") if c in conds]
+        L.append("| gap | R | source rank | n | " + " | ".join(show_c) + " |")
+        L.append("|---|---|---|---|" + "---|" * len(show_c))
+        for v, rm in groups:
+            for b in ("top 5", "6-50", "not in top 50"):
+                cells, n = [], 0
+                for c in show_c:
+                    xs = [e for e in by[(v, rm, c)] if bucket(e.get("naive_rank")) == b]
+                    n = max(n, len(xs))
+                    cells.append(pct(mean(acc(e) for e in xs)) if xs else "–")
+                if n:
+                    L.append(f"| {v} | {rm} | {b} | {n} | " + " | ".join(cells) + " |")
+
+    # ---------------------------------------------------------------- 9 noise floor
     if args.repeat_dir:
         rep = {(e["key"], e["condition"]): e for e in load(args.repeat_dir)}
-        L.append("\n## 8. Noise floor — two runs of the same instances\n")
+        L.append("\n## 9. Noise floor — two runs of the same instances\n")
         L.append("Differences smaller than this disagreement rate should not be interpreted.\n")
         L.append("| cond | n both | disagree on correct/wrong (%) | acc run 1 | acc run 2 |")
         L.append("|---|---|---|---|---|")

@@ -163,7 +163,7 @@ def main():
     ap.add_argument("--conditions", default="1,2,2p,3,3h,G")
     ap.add_argument("--variants", default="A,B,C")
     ap.add_argument("--rmodes", default="R+", help="R+, R- or R+,R-")
-    ap.add_argument("--max-tool-calls", type=int, default=10)
+    ap.add_argument("--max-tool-calls", type=int, default=15)
     ap.add_argument("--k-probes", type=int, default=3,
                     help="phrasings used to decide whether the model already knows a deleted fact")
     ap.add_argument("--workers", type=int, default=16)
