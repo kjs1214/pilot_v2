@@ -1,0 +1,57 @@
+"""Print episodes for qualitative reading (needs --save-messages during the run).
+
+python scripts/show.py runs/qwen3-32b --variant B --condition 3 --wrong --limit 3
+python scripts/show.py runs/qwen3-32b --qid 8813f87c0bdd11eba7f7acde48001122
+"""
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from kbgap.pipeline import read_jsonl  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("run_dir")
+    ap.add_argument("--qid")
+    ap.add_argument("--variant")
+    ap.add_argument("--rmode")
+    ap.add_argument("--condition")
+    ap.add_argument("--wrong", action="store_true", help="only episodes judged wrong")
+    ap.add_argument("--limit", type=int, default=5)
+    ap.add_argument("--chars", type=int, default=900)
+    a = ap.parse_args()
+    shown = 0
+    for e in read_jsonl(os.path.join(a.run_dir, "episodes.jsonl")):
+        if a.qid and e["qid"] != a.qid:
+            continue
+        if a.variant and e["variant"] != a.variant:
+            continue
+        if a.rmode and e["rmode"] != a.rmode:
+            continue
+        if a.condition and e["condition"] != a.condition:
+            continue
+        ok = e["em"] > 0 or e["contains"] > 0
+        if a.wrong and ok:
+            continue
+        print("=" * 100)
+        print(f"{e['key']}  cond={e['condition']}  K={'+' if e.get('k_known') else '-'}  "
+              f"pred={e['prediction']!r}  gold={e['gold']!r}  {'OK' if ok else 'WRONG'}")
+        print(f"gap={' | '.join(e['gap'])} | ?   fill={e['gold_fill']!r}   "
+              f"stated={e['missing_statements'][:1]}  saw_source={e['saw_source']}")
+        for w in e["writes"]:
+            print(f"  write: {w['subject']} | {w['relation']} | {w['object']}  "
+                  f"accepted={w['accepted']} on_gap={w.get('on_gap')} correct={w.get('correct')}")
+        for m in (e.get("messages") or [])[1:]:
+            print(f"--- {m['role']}\n{m['content'][:a.chars]}")
+        shown += 1
+        if shown >= a.limit:
+            break
+    if shown == 0:
+        print("no matching episodes (did you run with --save-messages?)")
+
+
+if __name__ == "__main__":
+    main()

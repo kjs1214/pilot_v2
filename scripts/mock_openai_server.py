@@ -1,0 +1,87 @@
+"""OpenAI-compatible stand-in for the model server, driven by the scripted gold policy.
+
+Lets the whole flow (server start, HTTP client, filters, episodes, analysis) run on a CPU:
+    MOCK_LLM=1 bash scripts/run_all.sh dev
+Never use its numbers as results: it reads the gold chain.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from kbgap.oracle import OracleLLM  # noqa: E402
+from kbgap.pipeline import read_jsonl  # noqa: E402
+from kbgap.variants import Instance  # noqa: E402
+
+CB_RE = re.compile(r"Question: (.*)\nAnswer:\s*$", re.S)
+
+
+def build(data_dir):
+    by_question, by_probe = {}, {}
+    for row in read_jsonl(os.path.join(data_dir, "instances.jsonl")):
+        inst = Instance.from_dict(row)
+        by_question.setdefault(inst.question, inst)       # the gold chain is the same for every variant
+        for q in inst.probes or [inst.probe]:
+            by_probe[q] = inst
+    return by_question, by_probe
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--name", default="mock")
+    a = ap.parse_args()
+    by_question, by_probe = build(a.data_dir)
+    oracle = OracleLLM()
+
+    def reply(messages):
+        if messages and messages[0]["role"] == "system":
+            q = next((m["content"][len("Question: "):] for m in messages
+                      if m["role"] == "user" and m["content"].startswith("Question: ")), None)
+            inst = by_question.get(q)
+            return oracle.chat(messages, meta={"inst": inst}) if inst else "<answer>unknown</answer>"
+        m = CB_RE.search(messages[-1]["content"]) if messages else None
+        inst = by_probe.get(m.group(1)) if m else None
+        return oracle.chat(messages, meta={"inst": inst, "condition": "probe"}) if inst else "unknown"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send_json(self, obj, code=200):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.rstrip("/").endswith("/models"):
+                self.send_json({"object": "list", "data": [{"id": a.name, "object": "model"}]})
+            else:
+                self.send_json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            req = json.loads(self.rfile.read(n) or b"{}")
+            text = reply(req.get("messages", []))
+            self.send_json({
+                "id": "mock", "object": "chat.completion", "created": int(time.time()),
+                "model": req.get("model", a.name),
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": text}}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+    ThreadingHTTPServer(("0.0.0.0", a.port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

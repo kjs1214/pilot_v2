@@ -1,0 +1,153 @@
+# 실행 순서 (VESSL, H100 1장 기준)
+
+```
+GitHub에 push → Job: dev → 대화 기록 확인·프롬프트 고정 → Job: mini → Job: pilot → Job: repeat → summary.md
+```
+
+코드와 결과는 볼륨의 `/root/kbgap`에 놓인다(저장소 이름은 `pilot_v2`, 볼륨의 폴더 이름만 `kbgap`).
+예전 SkillRL 파일럿 폴더와 섞이지 않게 하려는 것.
+
+## 1. Job 설정
+
+| 항목 | 값 |
+|---|---|
+| GPU | H100 1장 (볼륨과 같은 클러스터의 사양) |
+| 볼륨 | `kjs1214` 볼륨을 `/root`에 |
+| 이미지 | 지금까지 쓰던 워크스페이스와 같은 이미지 |
+| 명령 | 아래 한 줄 (끝의 단계 이름만 바꾼다) |
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/run_all.sh dev'
+```
+
+단계 이름: `dev` → `mini` → `pilot` → `repeat`. 설정을 바꿀 때는 `bash scripts/run_all.sh` 앞에 붙인다.
+예: `MODEL=Qwen/Qwen3-30B-A3B bash scripts/run_all.sh dev`
+
+CLI로 올릴 때:
+
+```bash
+vesslctl volume list                 # kjs1214 볼륨의 slug
+vesslctl resource-spec list          # H100 1장 사양의 slug
+vesslctl job create \
+  --name kbgap-dev \
+  --resource-spec <H100 사양 slug> \
+  --image <워크스페이스와 같은 이미지> \
+  --cluster-volume <kjs1214 slug>:/root \
+  --cmd "bash -c 'set -eo pipefail; export HOME=/root; cd /root; [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/run_all.sh dev'"
+vesslctl job list
+vesslctl job logs <job slug> --follow
+```
+
+- 첫 Job은 환경이 없으면 `scripts/setup_workspace.sh`를 스스로 돌린다: `/root/venv`(있으면 재사용, vLLM 없으면 설치),
+  패키지 설치, 2Wiki dev·train 다운로드(약 740 MB)와 KB·문단 색인 만들기, 스크립트 정책으로 배관 점검.
+  그다음 모델을 받는다(Qwen3-32B는 약 65 GB, `/root/.cache/huggingface`에 남아 다음 Job부터는 바로 뜬다).
+- GPU 시간으로 다운로드하기 아까우면, CPU 워크스페이스에서 먼저 한 번:
+  ```bash
+  cd /root && git clone https://github.com/kjs1214/pilot_v2.git kbgap && cd kbgap
+  PREFETCH=1 bash scripts/setup_workspace.sh      # 환경 + 데이터 + 배관 점검 + 모델 받기
+  ```
+- 로그는 `logs/<단계>_<시각>.log`, 모델 서버 로그는 `logs/vllm.log`. 요약 표는 Job 로그 끝에도 그대로 찍힌다.
+- 끝난 에피소드는 건너뛴다. 중간에 끊기면 같은 명령으로 Job을 다시 올리면 이어서 돈다.
+
+## 2. 단계별로 할 일
+
+### dev — 0단계 시운전 (20문항, 따로 떼어 둔 문항)
+
+목적은 결과가 아니라 **모델이 지시를 따르는지** 보는 것. Job 로그 끝의 `2. Compliance` 표에서:
+
+| 볼 것 | 문제 신호 |
+|---|---|
+| `finish: format`, `format errors / ep` | 형식을 못 지킴 |
+| `<missing> written` (2p, 3, 3h, G) | 빈칸을 안 적음 → 알아채기를 잴 수 없음 |
+| `kb_add tried after seeing source` (3, 3h) | 낮으면 (3)이 사실상 (2) |
+| `finish: budget`, `context` | 헤매거나 대화가 너무 길어짐 |
+
+로그에 조건 2p·3·G의 대화 기록이 하나씩 찍힌다. 더 보려면 CPU 워크스페이스에서:
+
+```bash
+cd /root/kbgap && source scripts/env.sh
+python scripts/show.py runs/qwen3-32b/dev --condition 3 --wrong --limit 5
+```
+
+프롬프트를 고쳐야 하면 `kbgap/prompts.py`를 고쳐 push하고, 볼륨에서 `rm -rf /root/kbgap/runs/qwen3-32b/dev` 뒤 dev를 다시 돌린다.
+**dev가 통과하면 프롬프트를 고정한다.** 이후 단계의 문항으로 프롬프트를 손보지 않는다.
+dev에 쓴 문항은 mini·pilot에서 자동으로 제외된다.
+
+로그의 `finished ... in N s`가 20문항(360 에피소드 + 거르기)에 걸린 시간이다. 본 파일럿은 대략 그 15배.
+
+### mini — 1단계 (50문항 × A·B·C × 조건 1·2·3)
+
+`3. Accuracy` 표에서: 조건 1이 거의 0인지(높으면 모델 기억이 구멍을 메우는 것), 조건 2가 얼마나 회복하는지.
+`1. Selection`에서 거르기 통과율(300문항을 모으려면 몇 개를 돌려야 하는지)을 본다.
+
+### pilot — 2단계 (300문항 × A·B·C × 조건 1·2·2p·3·3h·G)
+
+mini와 같은 폴더를 쓰므로 mini가 한 부분은 건너뛰고 이어서 돈다. 결과 읽는 순서:
+
+1. `2. Compliance` — 조건 차이가 "지시를 따랐는가"의 차이가 아닌지
+2. `4. Ladder` — 빈칸 종류별 (2→3), (3→3h)
+3. `5. Interaction` — 단계 효과가 빈칸 종류 사이에서 다른가 (H1)
+4. `6. Process` — 틀린 경우가 "원문을 못 봄"인지 "보고도 틀림"인지, 써넣은 값이 맞았는지
+5. 칸마다 틀린 대화 20개쯤 직접 읽기 (`show.py --variant B --condition 3 --wrong`)
+
+판정 기준 (결과를 보기 전에 고정):
+
+| 결과 | 해석 | 다음 |
+|---|---|---|
+| 빈칸 종류별로 (3)−(2)가 다름 (`5. Interaction`의 CI가 0을 벗어남) | 보완의 이득이 빈칸 종류에 달림 | 본 실험으로 |
+| 모든 종류에서 (3)−(2), (3h)−(3)가 잡음 바닥 안 | 한 질문 안에서는 보완이 일을 안 함 | 질문 간 재사용·오염 쪽으로 |
+| 어떤 종류에서 (3h)−(3)가 크고 빈칸 지목 정확도가 낮음 | 병목은 알아채기 | 방법은 알아채기를 겨냥 |
+| 틀린 경우 대부분이 "원문을 못 봄" | 병목은 질의 만들기 | 방법은 검색 쪽 |
+| 틀린 경우 대부분이 "원문을 보고도 틀림" | 병목은 읽기·통합 | 방법은 읽고 쓰는 쪽 |
+| 조건 1이 0보다 한참 높음 | 모델 기억이 구멍을 메움 | K로 나눠 다시 보고 거르기 강화 |
+
+### repeat — 잡음 바닥 (조건 2를 앞 100문항에서 한 번 더)
+
+끝나면 요약에 `8. Noise floor`가 붙는다. 그 불일치율보다 작은 차이는 해석하지 않는다.
+
+## 3. 설정 (명령 앞에 붙이는 환경 변수)
+
+| 변수 | 기본값 | 뜻 |
+|---|---|---|
+| `MODEL` | `Qwen/Qwen3-32B` | HF 이름 또는 로컬 경로 |
+| `TAG` | 모델 이름 소문자 (`qwen3-32b`) | 결과 폴더 `runs/<TAG>/` |
+| `TP` | 1 | 모델에 쓸 GPU 수 |
+| `MAX_LEN` / `GPU_MEM` | 16384 / 0.92 | vLLM `--max-model-len` / `--gpu-memory-utilization` |
+| `VLLM_ARGS` | 없음 | vLLM에 그대로 넘길 추가 옵션 |
+| `NO_THINKING` | 1 | Qwen3식 `<think>` 끄기 |
+| `N` / `N_DEV` / `N_MINI` / `N_REP` | 300 / 20 / 50 / 100 | 단계별 문항 수 |
+| `CONDITIONS` | `1,2,2p,3,3h,G` | pilot·dev의 조건 |
+| `RMODES` | `R+` | `R+,R-`로 주면 원문을 차단한 경우도 돈다 |
+| `WORKERS` | 32 | 동시에 도는 에피소드 수 |
+| `WORKSPACE_SLUG` | 없음 | 워크스페이스에서 돌릴 때, 끝나면 그 워크스페이스를 pause |
+
+## 4. GPU 없이 흐름만 점검
+
+```bash
+bash scripts/run_all.sh oracle             # 배관 점검: SELFCHECK PASSED가 나와야 한다 (1분)
+MOCK_LLM=1 N_DEV=5 bash scripts/run_all.sh dev   # 가짜 모델 서버로 dev 단계 전체를 돌려 본다
+```
+
+`MOCK_LLM=1`은 정답 사슬을 아는 스크립트 정책이라 숫자에 의미가 없다. 결과는 `runs/mock-gold-policy/`에 따로 쌓인다.
+
+## 5. 워크스페이스에서 직접 돌릴 때
+
+```bash
+cd /root/kbgap
+WORKSPACE_SLUG=<slug> nohup bash scripts/run_all.sh pilot > /dev/null 2>&1 &
+tail -f logs/pilot_*.log
+```
+
+## 6. 막히면
+
+| 증상 | 조치 |
+|---|---|
+| `[llm] start FAILED` + `ninja`/`nvcc` 오류 | `VLLM_USE_FLASHINFER_SAMPLER=0`이 기본으로 들어가 있다. 다른 오류면 `logs/vllm.log` 끝부분 확인 |
+| 모델이 메모리에 안 올라감, 또는 "max seq len ... larger than ... KV cache" | `MAX_LEN=12288`, 또는 FP8 체크포인트, 또는 GPU 2장에 `TP=2` |
+| `[llm] not ready after 60 min` | 모델 다운로드가 오래 걸리는 것. `WAIT_MIN=120`, 또는 CPU 워크스페이스에서 `PREFETCH=1` |
+| `[select] every call in a batch failed` | 모델 서버가 죽었거나 요청이 거절됨. 바로 위 `[error]` 줄과 `logs/vllm.log` |
+| `N of M failed and were NOT recorded` | 일시 오류. 같은 명령을 다시 돌리면 그것만 다시 시도 |
+| `finish: context`가 많음 | 대화가 컨텍스트를 넘김. `MAX_LEN`을 올리거나 도구 호출 한도를 줄임(`run_pilot.py --max-tool-calls`) |
+| Hugging Face 다운로드 제한 | 명령 앞에 `HF_TOKEN=<Read 토큰>` |
+| `git pull`이 거절됨 | 볼륨에서 파일을 직접 고친 경우. 고친 걸 버려도 되면 `git -C /root/kbgap reset --hard origin/main` |
+| venv를 새로 만들고 싶음 | `rm -rf /root/venv` 뒤 `bash scripts/setup_workspace.sh` |
