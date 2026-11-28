@@ -142,7 +142,8 @@ tail -f logs/pilot_*.log
 
 | 증상 | 조치 |
 |---|---|
-| `[llm] start FAILED` + `ninja`/`nvcc` 오류 | `VLLM_USE_FLASHINFER_SAMPLER=0`이 기본으로 들어가 있다. 다른 오류면 `logs/vllm.log` 끝부분 확인 |
+| `[llm] start FAILED` | 로그 전체에서 뽑은 `error lines`가 바로 아래 찍힌다. 그다음 자동으로 한 번 더 시도한다(`--enforce-eager`, KV cache 문제면 `max_len 12288`·`gpu_mem 0.95`). 성공한 설정은 `logs/vllm_fallback.env`에 저장돼 이후 단계도 같은 설정을 쓴다. 기본값으로 다시 시도하려면 그 파일을 지운다. 두 번 다 실패하면 두 `error lines` 블록을 확인 |
+| `gcc: not found` / `Python.h: missing` | vLLM이 시작할 때 커널을 컴파일하는 데 필요해서, 없으면 apt로 자동 설치한다(시스템 패키지는 볼륨에 남지 않아 Job마다). `NO_APT=1`로 끌 수 있다 |
 | 모델이 메모리에 안 올라감, 또는 "max seq len ... larger than ... KV cache" | `MAX_LEN=12288`, 또는 FP8 체크포인트, 또는 GPU 2장에 `TP=2` |
 | `[llm] not ready after 60 min` | 모델 다운로드가 오래 걸리는 것. `WAIT_MIN=120`, 또는 CPU 워크스페이스에서 `PREFETCH=1` |
 | `[select] every call in a batch failed` | 모델 서버가 죽었거나 요청이 거절됨. 바로 위 `[error]` 줄과 `logs/vllm.log` |

@@ -58,6 +58,7 @@ episodes () {   # out_dir n seed conditions [extra run_pilot.py args...]
   local out=$1 n=$2 seed=$3 conds=$4; shift 4
   local think=(); if [ "$NO_THINKING" = "1" ]; then think=(--no-thinking); fi
   mkdir -p "$out"
+  echo "$(ts)  phase=$PHASE  server: ${LLM_SETTINGS:-?}  no_thinking=$NO_THINKING" >> "$out/server.txt"
   echo "[$(ts)] $out  n=$n seed=$seed conditions=$conds"
   local t0=$SECONDS
   "$PY" scripts/run_pilot.py --data-dir "$DATA_DIR" --out "$out" --model "$SERVED_NAME" \
