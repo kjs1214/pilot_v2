@@ -186,6 +186,21 @@ def _contains_words(longer: list[str], shorter: list[str]) -> bool:
     return n > 0 and any(longer[i:i + n] == shorter for i in range(len(longer) - n + 1))
 
 
+def name_match(kb: KnowledgeBase, said: str, *gold_names) -> bool:
+    """Same entity: KB alias resolution, the same key, or one name contained word-for-word in the other."""
+    if not said:
+        return False
+    golds = [g for g in gold_names if g]
+    if any(g in kb.resolve(said) for g in golds):
+        return True
+    a = _key(said)
+    keys = {_key(g) for g in golds}
+    if a in keys:
+        return True
+    aw = a.split()
+    return any(k and (_contains_words(aw, k.split()) or _contains_words(k.split(), aw)) for k in keys)
+
+
 def subject_match(kb: KnowledgeBase, said: str, inst) -> bool:
     if not said:
         return False
@@ -430,10 +445,20 @@ class Episode:
         inst = self.inst
         acted_on = self.gap_statement(gap_events) or (missing_stmts[-1] if missing_stmts else None)
         detect = self.matches_gap(acted_on)
+        x, r1, d = inst.t1
+        _, r2, y = inst.t2
+        chain = (((x, inst.title0), r1, d), ((d, inst.title1), r2, y))
         for w in self.writes:
             w["on_gap"] = bool(subject_match(self.kb, w["subject"], inst)
                                and relation_match(w["relation"], inst.gap_relation))
             w["correct"] = bool(w["on_gap"] and value_match(self.kb, w["object"], inst.gold_fill))
+            # one of the two facts of the gold chain (e.g. re-writing the hop that is still in the KB,
+            # which the "add it before you use it" rule asks for). A write that is neither is a fact
+            # in the wrong slot - e.g. a neighbour's date of death.
+            w["on_chain"] = bool(w["correct"]) or any(
+                name_match(self.kb, w["subject"], *names) and relation_match(w["relation"], r)
+                and value_match(self.kb, w["object"], o)
+                for names, r, o in chain)
         acc = [w for w in self.writes if w["accepted"]]
         return {
             "key": inst.key, "qid": inst.qid, "variant": inst.variant, "rmode": inst.rmode,

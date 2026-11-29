@@ -47,10 +47,22 @@ def refused(xs) -> str:
     return pct(sum(w.get("message") == "not_stated" for w in ws) / len(ws)) if ws else "–"
 
 
-def off_gap(e) -> bool:
-    """An accepted write that is not the deleted fact - e.g. a neighbour's attribute (a true fact,
-    since verified writes must be supported by a passage, but in the wrong slot)."""
-    return any(w.get("accepted") and not w.get("on_gap") for w in e.get("writes", []))
+def rewrote_chain(e) -> bool:
+    """Accepted write of the OTHER fact of the gold chain (already in the KB; harmless)."""
+    return any(w.get("accepted") and not w.get("on_gap") and w.get("on_chain") for w in e.get("writes", []))
+
+
+def wrong_slot(e) -> bool:
+    """Accepted write that is neither the deleted fact nor the other chain fact - e.g. a neighbour's
+    attribute, as when the agent wrote the grandfather's date of death for a father question."""
+    return any(w.get("accepted") and not w.get("on_gap") and not w.get("on_chain") for w in e.get("writes", []))
+
+
+def slot_cell(xs, fn) -> str:
+    acc = [w for e in xs for w in e.get("writes", []) if w.get("accepted")]
+    if acc and any("on_chain" not in w for w in acc):
+        return "n/a (older run)"
+    return pct(mean(fn(e) for e in xs))
 
 
 def mean(xs):
@@ -251,8 +263,9 @@ def main():
     # ---------------------------------------------------------------- 6 process
     L.append("\n## 6. Process (%) — calls are means\n")
     L.append("| gap | R | cond | calls | saw the missing value in a passage | wrong although seen | "
-             "gap named correctly | wrote correct fact | wrote wrong fact on the gap | wrote a fact off the gap |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|")
+             "gap named correctly | wrote correct fact | wrote wrong fact on the gap | "
+             "re-wrote the other chain fact | wrote a fact in a wrong slot |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
     for v, rm in groups:
         for c in conds:
             xs = by[(v, rm, c)]
@@ -267,7 +280,8 @@ def main():
                 f"{pct(mean(e['gap_detected'] for e in xs)) if spec['gap'] else 'n/a'} | "
                 f"{pct(mean(e['write_correct'] for e in xs)) if spec['add'] else 'n/a'} | "
                 f"{pct(mean(e['write_wrong'] for e in xs)) if spec['add'] else 'n/a'} | "
-                f"{pct(mean(off_gap(e) for e in xs)) if spec['add'] else 'n/a'} |")
+                f"{slot_cell(xs, rewrote_chain) if spec['add'] else 'n/a'} | "
+                f"{slot_cell(xs, wrong_slot) if spec['add'] else 'n/a'} |")
             rows.append(dict(table="process", variant=v, rmode=rm, condition=c, n=len(xs),
                              tool_calls=mean(e["n_tool_calls"] for e in xs),
                              saw_source=mean(e["saw_source"] for e in xs),

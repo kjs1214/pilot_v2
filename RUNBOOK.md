@@ -168,3 +168,8 @@ tail -f logs/pilot_*.log
   에이전트가 KB에 있는 사실까지 조회하지 않고 검색했다. 프롬프트 버전 v3.1 (3h 힌트만 다름).
 - pilot 전에 3·3h만 짧게 dev를 다시 돌려 판정자와 힌트가 의도대로 작동하는지 본다:
   `CONDITIONS=3,3h bash scripts/run_all.sh dev`
+
+- **써넣기 분류 정정**: "빈칸이 아닌 칸에 쓴 것"을 둘로 나눴다. `re-wrote the other chain fact`는 정답 사슬의
+  다른 사실(이미 KB에 있는 것)을 "쓰고 나서 써라" 규칙 때문에 다시 쓴 것이라 무해하다.
+  `wrote a fact in a wrong slot`만 엉뚱한 칸 쓰기다(예: 아버지 질문에 할아버지의 사망일).
+- 선택에서 빠진 문항 보기: `python scripts/show_selection.py runs/qwen3-32b/dev` (기본 source_not_stated)
