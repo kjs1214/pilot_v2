@@ -32,8 +32,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from kbgap.pipeline import read_jsonl  # noqa: E402
 from kbgap.prompts import CONDITIONS, LADDER  # noqa: E402
 
-COND_ORDER = ["0", "1", "2", "2p", "3", "3h", "G"]
-PAIRS = list(zip(LADDER, LADDER[1:])) + [("3", "G"), ("1", "3")]
+COND_ORDER = ["0", "0s", "1", "2", "2a", "2b", "2r", "2p", "3", "3h", "G"]
+PAIRS = list(zip(LADDER, LADDER[1:])) + [("3", "G"), ("1", "3"), ("2", "2a"), ("2", "2b"), ("2", "2r"), ("2r", "3")]
 VARIANT_PAIRS = [("A", "B"), ("A", "C"), ("B", "C")]
 
 
@@ -134,8 +134,12 @@ def main():
     versions = sorted({str(e.get("prompt_version", "v1")) for e in eps})
     L.append(f"# Summary — {os.path.basename(os.path.normpath(args.run_dir))} ({model}, prompts {', '.join(versions)})"
              f"{'  [STRICT scoring: exact match or same KB entity]' if STRICT else ''}\n")
-    if len(versions) > 1:
-        L.append("**WARNING: episodes from different prompt versions are mixed in this directory.**\n")
+    per_cond = defaultdict(set)
+    for e in eps:
+        per_cond[e["condition"]].add(str(e.get("prompt_version", "v1")))
+    mixed = sorted(c for c, vs in per_cond.items() if len(vs) > 1)
+    if mixed:
+        L.append(f"**WARNING: conditions {mixed} contain episodes from different prompt versions.**\n")
 
     # ---------------------------------------------------------------- 1 selection
     sel = read_jsonl(os.path.join(args.run_dir, "selection.jsonl"))
@@ -157,17 +161,19 @@ def main():
 
     # ---------------------------------------------------------------- 2 compliance
     L.append("\n## 2. Compliance (%) — does the model do what the condition asks?\n")
-    L.append("| cond | n | finish: answer | budget | format | context | format errors / ep | unclosed tags / ep | "
+    L.append("| R | cond | n | finish: answer | budget | format | context | format errors / ep | unclosed tags / ep | "
              "repeated search/read / ep | `<missing>` written | searched | read | kb_add tried | "
              "kb_add tried after seeing source | writes refused: not stated | unknown |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
-    for c in conds:
-        xs = by[("*", c)]
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for rm_, c in [(r, c) for r in rmodes for c in conds]:
+        xs = [e for e in by[("*", c)] if e["rmode"] == rm_]
+        if not xs:
+            continue
         fin = Counter(e["finish"] for e in xs)
         spec = CONDITIONS[c]
         seen = [e for e in xs if e["saw_source"]]
         L.append(
-            f"| {c} | {len(xs)} | {pct(fin['answer'] / len(xs))} | {pct(fin['budget'] / len(xs))} | "
+            f"| {rm_} | {c} | {len(xs)} | {pct(fin['answer'] / len(xs))} | {pct(fin['budget'] / len(xs))} | "
             f"{pct(fin['format'] / len(xs))} | {pct(fin['context'] / len(xs))} | "
             f"{mean(e['format_errors'] for e in xs):.2f} | "
             f"{mean(e.get('lenient_parses', 0) for e in xs):.2f} | "

@@ -68,10 +68,13 @@ episodes () {   # out_dir n seed conditions [extra run_pilot.py args...]
   echo "[$(ts)] finished $out in $(( SECONDS - t0 ))s"
 }
 
-exclude_dev () {   # prints the --exclude-from arguments for every dev run so far
-  local f files=()
+exclude_dev () {   # dev questions never enter mini/pilot: by seed (works on a fresh volume) and by file
+  local f files=() out="--exclude-seeds $DEV_SEED"
   for f in "$RUN"/dev*/selection.jsonl; do [ -s "$f" ] && files+=("$f"); done
-  if [ ${#files[@]} -gt 0 ]; then echo "--exclude-from ${files[*]}"; fi
+  if [ ${#files[@]} -gt 0 ]; then out="$out --exclude-from ${files[*]}"; fi
+  # POOL_FROM: selection.jsonl of a reference run -> same question pool and R+ verdicts for this model
+  if [ -n "${POOL_FROM:-}" ] && [ -s "${POOL_FROM}" ]; then out="$out --pool-from $POOL_FROM"; fi
+  echo "$out"
 }
 
 report () {   # the summary is printed too, so it is readable from the job log

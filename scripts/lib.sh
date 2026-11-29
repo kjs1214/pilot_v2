@@ -3,9 +3,9 @@
 # If vLLM fails to start, the real cause is usually far above the final traceback, so the error lines
 # of the whole log are printed. Then it retries once with settings that avoid the common start-up
 # failures (--enforce-eager: no torch.compile / CUDA graphs; a shorter context and more GPU memory
-# when the log mentions the KV cache). Settings that worked are saved in logs/vllm_fallback.env and
+# when the log mentions the KV cache). Settings that worked are saved in logs/vllm_fallback_<TAG>.env and
 # reused by later phases, so every phase of a run uses the same server settings. NO_FALLBACK=1 disables
-# the retry; rm logs/vllm_fallback.env to try the defaults again.
+# the retry; rm logs/vllm_fallback_<TAG>.env to try the defaults again.
 LLM_PID=""
 LLM_SETTINGS=""
 
@@ -111,7 +111,7 @@ start_llm () {
   fi
   llm_diag
   ensure_compiler
-  local saved="$LOG_DIR/vllm_fallback.env"
+  local saved="$LOG_DIR/vllm_fallback_${TAG:-model}.env"
   local max_len=$MAX_LEN gpu_mem=$GPU_MEM extra="${VLLM_ARGS:-}"
   if [ -s "$saved" ] && [ -z "${NO_FALLBACK:-}" ]; then
     # shellcheck disable=SC1090

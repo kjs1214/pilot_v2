@@ -58,14 +58,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dir")
     ap.add_argument("--strict", action="store_true", help="exact match or same KB entity only")
+    ap.add_argument("--rmode", default="R+")
     a = ap.parse_args()
-    eps = list(read_jsonl(os.path.join(a.run_dir, "episodes.jsonl")))
+    eps = [e for e in read_jsonl(os.path.join(a.run_dir, "episodes.jsonl")) if e.get("rmode", "R+") == a.rmode]
     if not any(e.get("messages") for e in eps):
         raise SystemExit("episodes were saved without transcripts (--save-messages)")
     by = defaultdict(list)
     for e in eps:
         by[(e["variant"], e["condition"])].append(e)
-    conds = [c for c in ("2", "2p", "3", "3h") if any(k[1] == c for k in by)]
+    conds = [c for c in ("2", "2a", "2b", "2r", "2p", "3", "3h") if any(k[1] == c for k in by)]
+
+    ctrl = by[("A", "0s")]
+    if ctrl:
+        lk = [e for e in ctrl if looked_up_bridge(e)]
+        se = [e for e in ctrl if e["calls"].get("search", 0) > 0]
+        print("Control - nothing is missing, search is available (0s): "
+              f"{len(ctrl)} questions, looked the bridge up in the KB {pct(len(lk), len(ctrl)).strip()}%, "
+              f"searched at all {pct(len(se), len(ctrl)).strip()}%, "
+              f"accuracy {pct(sum(correct(e, a.strict) for e in ctrl), len(ctrl)).strip()}%\n")
 
     print("First-hop gaps (A, C): after the bridge entity was visible in a passage, did the agent look it up in the KB?")
     print("| gap | cond | saw bridge | looked it up in KB (%) | acc if looked up | acc if not |")

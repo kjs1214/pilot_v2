@@ -173,3 +173,21 @@ tail -f logs/pilot_*.log
   다른 사실(이미 KB에 있는 것)을 "쓰고 나서 써라" 규칙 때문에 다시 쓴 것이라 무해하다.
   `wrote a fact in a wrong slot`만 엉뚱한 칸 쓰기다(예: 아버지 질문에 할아버지의 사망일).
 - 선택에서 빠진 문항 보기: `python scripts/show_selection.py runs/qwen3-32b/dev` (기본 source_not_stated)
+
+
+## 밤새 돌리기 (`scripts/night.sh`)
+
+한 번 올려 두면 단계별로 알아서 돈다. 한 단계가 실패해도 기록만 남기고 다음 단계로 간다. 끝난 에피소드는
+건너뛰므로 같은 명령으로 이어서 돌릴 수 있고, 이미 있는 pilot 결과도 그대로 쓴다.
+
+| 단계 | 내용 |
+|---|---|
+| 1 | 주 모델(Qwen3-32B), 복구 가능(R+): 기존 사다리 + 조건 `2a`(같은 규칙을 다른 말로) `2b`(+KB는 믿을 만하다) `2r`(+찾은 뒤 KB로 돌아가라) `0s`(빈칸 없음, 검색 가능) |
+| 2 | 주 모델, 복구 불가(R-, 원문 문단 제거): 2, 2r, 3, 3h |
+| 3 | 주 모델 잡음 바닥 |
+| 4 | 다른 모델(Qwen3-14B, phi-4, Qwen2.5-32B-Instruct): dev 점검 뒤 1,2,2p,3,3h,2r,0s. 문항은 주 모델이 "원문이 사실을 말한다"고 판정한 문항 풀을 같이 쓴다 |
+| 5 | 모델별 한 장 요약: 이행률, 정답률, 다리를 찾은 뒤 KB로 돌아갔는지 |
+
+- Job 명령 끝을 `bash scripts/night.sh`로. 모델 목록은 `OTHER_MODELS="a b c"`, 주 모델은 `MAIN_MODEL=`로 바꾼다.
+- 로그: Job 로그에는 진행 줄만, 전체는 `logs/night_full.log`, 요약은 `logs/night_<시각>.log` 끝.
+- dev 문항은 seed로 다시 계산해 빼므로 새 볼륨에서도 pilot에 섞이지 않는다.

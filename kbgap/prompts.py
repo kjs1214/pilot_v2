@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v3.1"   # v3.1: only the 3h hint text changed
+PROMPT_VERSION = "v3.2"   # v3.1: 3h hint text; v3.2: adds conditions 2a, 2b, 2r, 0s (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -22,6 +22,11 @@ CONDITIONS = {
     "3":  dict(search=True,  add="verified",  gap=True,  hint=False, full_kb=False),
     "3h": dict(search=True,  add="verified",  gap=True,  hint=True,  full_kb=False),
     "G":  dict(search=False, add="generated", gap=True,  hint=False, full_kb=False),
+    # --- robustness / control conditions around condition 2 (search, no write) -------------------
+    "2a": dict(search=True,  add=None,        gap=False, hint=False, full_kb=False),   # same rule, other words
+    "2b": dict(search=True,  add=None,        gap=False, hint=False, full_kb=False),   # + "the KB is reliable"
+    "2r": dict(search=True,  add=None,        gap=False, hint=False, full_kb=False),   # + explicit "go back to the KB"
+    "0s": dict(search=True,  add=None,        gap=False, hint=False, full_kb=True),    # nothing missing, search available
 }
 
 LADDER = ["1", "2", "2p", "3", "3h"]
@@ -60,6 +65,18 @@ RULES = {
           "KB: a fact from your own knowledge must be added with kb_add before you use it."),
 }
 RULES["3h"] = RULES["3"]
+# How much instruction does it take to bring the agent back to the KB after a miss?
+#   2 / 2a : none (2a is a paraphrase of 2, to see whether the behaviour depends on wording)
+#   2b     : a cue that the KB can be trusted, no procedure
+#   2r     : the procedure spelled out
+#   0s     : no gap at all (baseline use of the KB when search is available)
+RULES["2a"] = ("The KB can have holes. Start with the KB. When a fact you need is not in it, look for "
+               "that fact in the passages (search them, or read one in full). Try other queries before "
+               "you answer \"unknown\".")
+RULES["2b"] = _SEARCH + " The facts that are in the KB are reliable; passages are only for what the KB lacks."
+RULES["2r"] = _SEARCH + (" After a passage gives you a missing fact, go back to the KB: look up the entity "
+                         "you just found and continue from the KB.")
+RULES["0s"] = _SEARCH
 
 FORMAT = (
     "Each turn, think briefly, then end your message with exactly one of these, "

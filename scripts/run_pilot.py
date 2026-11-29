@@ -54,7 +54,9 @@ def select_one(ws, llm, qid, args):
         return rec
     # R+ means the deleted fact is WRITTEN in a passage, not just that both names co-occur
     # ("member of the jury at the Berlin film festival" is not a place of death)
-    if "R+" in args.rmodes:
+    if "R+" in args.rmodes and qid in args.pool:
+        rec["stated_pids"] = args.pool[qid]
+    elif "R+" in args.rmodes:
         cache, stated = {}, {}
         for v in args.variants:
             inst = insts[(v, "R+")]
@@ -103,12 +105,24 @@ def stage1(ws, llm, args):
         need |= {("A", "R-"), ("B", "R-"), ("C", "R-")}
     cands = sorted(q for q, d in ws.instances.items() if need <= set(d))
     random.Random(args.seed).shuffle(cands)
-    if args.exclude_from:
-        excluded = set()
-        for ex_path in args.exclude_from:
-            excluded |= {r["qid"] for r in read_jsonl(ex_path)}
+    excluded = set()
+    for ex_path in args.exclude_from:
+        excluded |= {r["qid"] for r in read_jsonl(ex_path)}
+    # the dev questions can be recomputed without their files (another volume): dev tries the first
+    # --exclude-n candidates of its own seed's shuffle
+    base = sorted(q for q, d in ws.instances.items() if {("A", "R+"), ("B", "R+"), ("C", "R+")} <= set(d))
+    for sd in args.exclude_seeds:
+        order = list(base)
+        random.Random(sd).shuffle(order)
+        excluded |= set(order[:args.exclude_n])
+    if excluded:
         cands = [q for q in cands if q not in excluded]
-        print(f"[select] excluded {len(excluded)} qids from {args.exclude_from}", flush=True)
+        print(f"[select] excluded {len(excluded)} dev qids", flush=True)
+    if args.pool:
+        # one question pool for every model: questions whose source passages were judged to state the
+        # deleted facts in the reference run (same judge for all models); its verdicts are reused
+        cands = [q for q in cands if q in args.pool]
+        print(f"[select] question pool from the reference run: {len(cands)} candidates", flush=True)
     todo = [q for q in cands if q not in done]
     t0 = time.time()
     with ThreadPoolExecutor(args.workers) as pool:
@@ -147,6 +161,8 @@ def stage2(ws, llm, args, selected):
                 hop = "hop2" if v == "B" else "hop1"
                 k = (sel[f"k_{hop}"], sel.get(f"k_votes_{hop}"))
                 for c in args.conditions:
+                    if CONDITIONS[c]["full_kb"] and v != args.variants[0]:
+                        continue          # nothing is deleted there: one copy per question is enough
                     if (inst.key, c) not in done:
                         jobs.append((inst, c, k))
     print(f"[episodes] {len(jobs)} to run ({len(done)} already done)", flush=True)
@@ -202,6 +218,11 @@ def main():
     ap.add_argument("--save-messages", action="store_true")
     ap.add_argument("--exclude-from", nargs="*", default=[],
                     help="selection.jsonl files whose qids are never used (e.g. the dev/dry-run split)")
+    ap.add_argument("--exclude-seeds", default="", help="comma-separated seeds of dev runs to exclude")
+    ap.add_argument("--exclude-n", type=int, default=64, help="questions each dev run tried")
+    ap.add_argument("--pool-from", default=None,
+                    help="selection.jsonl of a reference run: use only its source-stated questions "
+                         "and reuse its verdicts (same question pool and R+ definition for every model)")
     ap.add_argument("--oracle", action="store_true", help="scripted gold policy (smoke test)")
     args = ap.parse_args()
     args.conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
@@ -210,6 +231,14 @@ def main():
     bad = [c for c in args.conditions if c not in CONDITIONS]
     if bad:
         raise SystemExit(f"unknown conditions: {bad}")
+    args.exclude_seeds = [int(x) for x in str(args.exclude_seeds).split(",") if x.strip()]
+    args.pool = {}
+    if args.pool_from and os.path.exists(args.pool_from) and \
+            os.path.abspath(args.pool_from) != os.path.abspath(os.path.join(args.out, "selection.jsonl")):
+        for r in read_jsonl(args.pool_from):
+            sp = r.get("stated_pids")
+            if sp and all(sp.values()):
+                args.pool[r["qid"]] = sp
     os.makedirs(args.out, exist_ok=True)
 
     ws = load_workspace(args.data_dir)
