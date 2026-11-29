@@ -13,6 +13,7 @@ from collections import Counter
 
 from .errors import ContextOverflow
 from .kb import KnowledgeBase, fmt
+from .judge import entails
 from .prompts import CONDITIONS, PROMPT_VERSION, system_prompt, tools_for
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
@@ -255,6 +256,7 @@ class Episode:
         self.queries: set[str] = set()
         self.reads: set[int] = set()
         self.repeats = 0                 # identical search or read issued again
+        self.judge_calls = 0             # entailment checks for verified writes (not agent tool calls)
         self.naive_rank = naive_rank(search, inst, self.blocked)
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
 
@@ -329,6 +331,16 @@ class Episode:
                 rec["message"] = "not_in_passage"
                 self.writes.append(rec)
                 return f"Rejected: passage P{pid} does not mention both the subject and the object."
+            # both names appearing is not enough ("king of Dahomey" is not a place of death):
+            # the passage has to state the triple
+            self.judge_calls += 1
+            stated = entails(self.llm, doc_string(self.search_engine.docs[pid])[:READ_CHARS], s, r, o,
+                             meta={"inst": self.inst})
+            rec["stated"] = stated
+            if not stated:
+                rec["message"] = "not_stated"
+                self.writes.append(rec)
+                return f"Rejected: passage P{pid} mentions both names but does not state that {s} | {r} | {o}."
         t = self.view.add(s, r, o)
         rec.update(accepted=True, message="ok")
         self.writes.append(rec)
@@ -439,7 +451,7 @@ class Episode:
             "gap_statement": acted_on, "gap_detected": detect,
             "gap_detected_any": any(self.matches_gap(x) for x in missing_stmts),
             "lenient_parses": lenient, "prompt_version": PROMPT_VERSION,
-            "repeats": self.repeats, "naive_rank": self.naive_rank,
+            "repeats": self.repeats, "naive_rank": self.naive_rank, "judge_calls": self.judge_calls,
             "writes": self.writes,
             "n_writes_accepted": len(acc),
             "write_correct": any(w["correct"] for w in acc),

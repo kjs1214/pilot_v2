@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v3.1"   # v3.1: only the 3h hint text changed
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -85,10 +85,15 @@ def tools_for(condition: str) -> list[str]:
 
 
 def hint_text(inst) -> str:
+    # The hint locates the gap and nothing else: it says that only this fact is missing, so the
+    # agent has no reason to distrust the rest of the KB (with the v3 wording, agents stopped
+    # looking up facts that were in the KB).
     if inst.variant == "C":
-        return (f'Hint: the KB has no "{inst.gap_relation}" relation; '
-                f"facts of that kind are missing.")
-    return f"Hint: the KB is missing the fact {inst.gap_subject} | {inst.gap_relation} | ?"
+        return (f'Hint: the KB has no "{inst.gap_relation}" relation, so the one "{inst.gap_relation}" '
+                f"fact you need ({inst.gap_subject} | {inst.gap_relation} | ?) is missing. "
+                "Every other fact you need is in the KB.")
+    return (f"Hint: exactly one fact you need is missing from the KB: "
+            f"{inst.gap_subject} | {inst.gap_relation} | ?. Every other fact you need is in the KB.")
 
 
 def system_prompt(condition: str, schema: list[str], inst=None) -> str:

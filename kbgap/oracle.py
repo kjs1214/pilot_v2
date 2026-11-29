@@ -25,6 +25,8 @@ def knows(inst) -> bool:
 
 class OracleLLM:
     def chat(self, messages, meta=None) -> str:
+        if meta and meta.get("condition") == "judge":
+            return "yes"              # the gold policy only writes / checks true, stated facts
         if not meta or messages[0]["role"] != "system":
             if meta and meta.get("condition") == "probe" and knows(meta["inst"]):
                 return meta["inst"].gold_fill

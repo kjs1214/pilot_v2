@@ -17,7 +17,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import dataclasses  # noqa: E402
+
 from kbgap.agent import Episode, closed_book  # noqa: E402
+from kbgap.judge import entails  # noqa: E402
+from kbgap.retriever import doc_string  # noqa: E402
 from kbgap.pipeline import load_workspace, read_jsonl, write_jsonl  # noqa: E402
 from kbgap.prompts import CONDITIONS  # noqa: E402
 from kbgap.text import contains_match, exact_match  # noqa: E402
@@ -48,6 +52,28 @@ def select_one(ws, llm, qid, args):
     if correct(rec["closed_book"], a.answer, ws.kb):
         rec["accepted"], rec["reason"] = False, "closed_book_correct"
         return rec
+    # R+ means the deleted fact is WRITTEN in a passage, not just that both names co-occur
+    # ("member of the jury at the Berlin film festival" is not a place of death)
+    if "R+" in args.rmodes:
+        cache, stated = {}, {}
+        for v in args.variants:
+            inst = insts[(v, "R+")]
+            fact = (inst.gap_subject, inst.gap_relation, inst.gold_fill)
+            ok = []
+            for pid in list(inst.source_docs)[:4]:
+                key = (fact, pid)
+                if key not in cache:
+                    cache[key] = entails(llm, doc_string(ws.search.docs[pid])[:4000], *fact,
+                                         meta={"inst": inst})
+                if cache[key]:
+                    ok.append(pid)
+            stated[v] = ok
+        rec["stated_pids"] = stated
+        if not all(stated.values()):
+            rec["accepted"] = False
+            rec["reason"] = "source_not_stated"
+            rec["not_stated"] = [v for v, ok in stated.items() if not ok]
+            return rec
     ep = Episode(llm, ws.kb, ws.search, a, "0", args.max_tool_calls,
                  meta={"inst": a, "condition": "0"}).run()
     rec["full_kb"] = ep["prediction"]
@@ -114,6 +140,10 @@ def stage2(ws, llm, args, selected):
                 inst = ws.instances[sel["qid"]].get((v, rm))
                 if inst is None:
                     continue
+                stated = (sel.get("stated_pids") or {}).get(v)
+                if rm == "R+" and stated:
+                    # "saw the source" counts only passages judged to state the fact
+                    inst = dataclasses.replace(inst, source_docs=list(stated))
                 hop = "hop2" if v == "B" else "hop1"
                 k = (sel[f"k_{hop}"], sel.get(f"k_votes_{hop}"))
                 for c in args.conditions:

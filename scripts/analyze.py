@@ -41,6 +41,12 @@ def acc(e) -> float:
     return float(e["em"] > 0 or e["contains"] > 0 or e.get("alias", 0) > 0)
 
 
+def refused(xs) -> str:
+    """Share of verified writes refused because the cited passage does not state the triple."""
+    ws = [w for e in xs for w in e.get("writes", []) if w.get("message") in ("ok", "not_stated")]
+    return pct(sum(w.get("message") == "not_stated" for w in ws) / len(ws)) if ws else "–"
+
+
 def off_gap(e) -> bool:
     """An accepted write that is not the deleted fact - e.g. a neighbour's attribute (a true fact,
     since verified writes must be supported by a passage, but in the wrong slot)."""
@@ -130,8 +136,8 @@ def main():
     L.append("\n## 2. Compliance (%) — does the model do what the condition asks?\n")
     L.append("| cond | n | finish: answer | budget | format | context | format errors / ep | unclosed tags / ep | "
              "repeated search/read / ep | `<missing>` written | searched | read | kb_add tried | "
-             "kb_add tried after seeing source | unknown |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+             "kb_add tried after seeing source | writes refused: not stated | unknown |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for c in conds:
         xs = by[("*", c)]
         fin = Counter(e["finish"] for e in xs)
@@ -148,6 +154,7 @@ def main():
             f"{pct(mean(e['calls'].get('read', 0) > 0 for e in xs)) if spec['search'] else 'n/a'} | "
             f"{pct(mean(len(e['writes']) > 0 for e in xs)) if spec['add'] else 'n/a'} | "
             f"{pct(mean(len(e['writes']) > 0 for e in seen)) if spec['add'] == 'verified' and seen else 'n/a'} | "
+            f"{refused(xs) if spec['add'] == 'verified' else 'n/a'} | "
             f"{pct(mean(e['unknown'] for e in xs))} |")
 
     # ---------------------------------------------------------------- 3 accuracy

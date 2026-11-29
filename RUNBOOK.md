@@ -155,3 +155,16 @@ tail -f logs/pilot_*.log
 | Hugging Face 다운로드 제한 | 명령 앞에 `HF_TOKEN=<Read 토큰>` |
 | `git pull`이 거절됨 | 볼륨에서 파일을 직접 고친 경우. 고친 걸 버려도 되면 `git -C /root/kbgap reset --hard origin/main` |
 | venv를 새로 만들고 싶음 | `rm -rf /root/venv` 뒤 `bash scripts/setup_workspace.sh` |
+
+
+## v3.1 변경 (pilot 전, 3h 대화 점검 결과)
+
+- **검증 강화**: 조건 3·3h의 `kb_add`는 인용 문단에 두 이름이 함께 나오는 것만으로 받지 않는다. 서빙 중인 모델이
+  "이 문단이 이 사실을 말하는가"를 판정해서(`kbgap/judge.py`) 아니면 거절한다. 이행률 표의
+  `writes refused: not stated`가 거절 비율이다. 판정자는 에이전트와 같은 모델이라 너그러울 수 있다(한계로 보고).
+- **R+ 정의 강화**: 선택 단계에서 원문 문단이 지운 사실을 실제로 말하는지 같은 판정자로 확인하고, 아니면
+  `source_not_stated`로 뺀다. "원문을 봤다"도 그렇게 확인된 문단만 센다.
+- **힌트 문구(3h)**: "빠진 사실은 이것 하나뿐이고 나머지는 KB에 있다"로 바꿨다. v3 문구에서는 힌트를 받은
+  에이전트가 KB에 있는 사실까지 조회하지 않고 검색했다. 프롬프트 버전 v3.1 (3h 힌트만 다름).
+- pilot 전에 3·3h만 짧게 dev를 다시 돌려 판정자와 힌트가 의도대로 작동하는지 본다:
+  `CONDITIONS=3,3h bash scripts/run_all.sh dev`
