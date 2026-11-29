@@ -37,7 +37,12 @@ PAIRS = list(zip(LADDER, LADDER[1:])) + [("3", "G"), ("1", "3")]
 VARIANT_PAIRS = [("A", "B"), ("A", "C"), ("B", "C")]
 
 
+STRICT = False      # --strict: exact match or the same KB entity only (no "gold contained in the answer")
+
+
 def acc(e) -> float:
+    if STRICT:
+        return float(e["em"] > 0 or e.get("alias", 0) > 0)
     return float(e["em"] > 0 or e["contains"] > 0 or e.get("alias", 0) > 0)
 
 
@@ -105,7 +110,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dir")
     ap.add_argument("--repeat-dir", default=None, help="a second run of the same instances (noise floor)")
+    ap.add_argument("--strict", action="store_true",
+                    help="score by exact match or same KB entity only; writes summary_strict.md/.csv")
     args = ap.parse_args()
+    global STRICT
+    STRICT = args.strict
+    suffix = "_strict" if STRICT else ""
 
     eps = load(args.run_dir)
     if not eps:
@@ -122,7 +132,8 @@ def main():
     L, rows = [], []
     model = eps[0].get("model", "?")
     versions = sorted({str(e.get("prompt_version", "v1")) for e in eps})
-    L.append(f"# Summary — {os.path.basename(os.path.normpath(args.run_dir))} ({model}, prompts {', '.join(versions)})\n")
+    L.append(f"# Summary — {os.path.basename(os.path.normpath(args.run_dir))} ({model}, prompts {', '.join(versions)})"
+             f"{'  [STRICT scoring: exact match or same KB entity]' if STRICT else ''}\n")
     if len(versions) > 1:
         L.append("**WARNING: episodes from different prompt versions are mixed in this directory.**\n")
 
@@ -347,12 +358,12 @@ def main():
             rows.append(dict(table="noise", condition=c, n=len(pairs), delta=dis))
 
     md = "\n".join(L) + "\n"
-    with open(os.path.join(args.run_dir, "summary.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(args.run_dir, f"summary{suffix}.md"), "w", encoding="utf-8") as f:
         f.write(md)
     fields = ["table", "variant", "rmode", "k", "condition", "n", "acc", "em", "unknown", "tool_calls",
               "delta", "ci_lo", "ci_hi", "b", "c", "p", "saw_source", "gap_detected",
               "write_correct", "write_wrong"]
-    with open(os.path.join(args.run_dir, "summary.csv"), "w", newline="", encoding="utf-8") as f:
+    with open(os.path.join(args.run_dir, f"summary{suffix}.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields, restval="")
         w.writeheader()
         w.writerows(rows)
