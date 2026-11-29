@@ -12,6 +12,7 @@ Tables
   3 Accuracy       variant x recoverability x K x condition
   4 Ladder         paired differences between neighbouring conditions (same instances)
   5 Interaction    H1: does the effect of a ladder step differ between gap types? (difference in differences)
+  5b               the same on questions whose source passages are easy to find for all three gap types
   6 Process        where it fails: not found vs found-but-unused, gap named correctly, writes right/wrong
   7 K vs popularity  is "model knows the fact" confounded with how often the entity is mentioned?
   8 Retrievability  is a gap type hard, or only its source passages hard to find with BM25?
@@ -38,6 +39,12 @@ VARIANT_PAIRS = [("A", "B"), ("A", "C"), ("B", "C")]
 
 def acc(e) -> float:
     return float(e["em"] > 0 or e["contains"] > 0 or e.get("alias", 0) > 0)
+
+
+def off_gap(e) -> bool:
+    """An accepted write that is not the deleted fact - e.g. a neighbour's attribute (a true fact,
+    since verified writes must be supported by a passage, but in the wrong slot)."""
+    return any(w.get("accepted") and not w.get("on_gap") for w in e.get("writes", []))
 
 
 def mean(xs):
@@ -205,11 +212,40 @@ def main():
                 rows.append(dict(table="interaction", variant=f"{v1}-{v2}", rmode=rm,
                                  condition=f"{c1}->{c2}", n=len(qids), delta=m, ci_lo=lo, ci_hi=hi, p=p))
 
+    # ---------------------------------------------------------------- 5b interaction, retrieval-balanced
+    ranks = defaultdict(dict)
+    for e in eps:
+        if "naive_rank" in e:
+            ranks[(e["qid"], e["rmode"])][e["variant"]] = e["naive_rank"]
+    easy = {q for (q, rm), r in ranks.items()
+            if len(r) == 3 and all(x is not None and x <= 5 for x in r.values())}
+    if easy:
+        L.append("\n## 5b. Interaction on questions whose source passages are easy to find for all three gaps\n")
+        L.append(f"Only questions where the plain query \"<subject> <relation>\" puts the source passage in the "
+                 f"top 5 for A, B and C ({len(easy)} questions), so a gap-type difference here is not a "
+                 f"retrieval difference.\n")
+        L.append("| R | step | contrast | n | ΔΔ (pp) | 95% CI | bootstrap p |")
+        L.append("|---|---|---|---|---|---|---|")
+        for rm in rmodes:
+            for c1, c2 in PAIRS:
+                for v1, v2 in VARIANT_PAIRS:
+                    d1, d2 = per_q.get((v1, rm, c1, c2)), per_q.get((v2, rm, c1, c2))
+                    if not d1 or not d2:
+                        continue
+                    qids = sorted(set(d1) & set(d2) & easy)
+                    if not qids:
+                        continue
+                    m, lo, hi, p = boot([d1[q] - d2[q] for q in qids])
+                    L.append(f"| {rm} | {c1}→{c2} | {v1}−{v2} | {len(qids)} | {100 * m:+.1f} | "
+                             f"[{100 * lo:+.1f}, {100 * hi:+.1f}] | {p:.3g} |")
+                    rows.append(dict(table="interaction_easy", variant=f"{v1}-{v2}", rmode=rm,
+                                     condition=f"{c1}->{c2}", n=len(qids), delta=m, ci_lo=lo, ci_hi=hi, p=p))
+
     # ---------------------------------------------------------------- 6 process
     L.append("\n## 6. Process (%) — calls are means\n")
     L.append("| gap | R | cond | calls | saw the missing value in a passage | wrong although seen | "
-             "gap named correctly | wrote correct fact | wrote wrong fact on the gap |")
-    L.append("|---|---|---|---|---|---|---|---|---|")
+             "gap named correctly | wrote correct fact | wrote wrong fact on the gap | wrote a fact off the gap |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
     for v, rm in groups:
         for c in conds:
             xs = by[(v, rm, c)]
@@ -223,7 +259,8 @@ def main():
                 f"{pct(mean(1 - acc(e) for e in seen)) if seen else '–'} | "
                 f"{pct(mean(e['gap_detected'] for e in xs)) if spec['gap'] else 'n/a'} | "
                 f"{pct(mean(e['write_correct'] for e in xs)) if spec['add'] else 'n/a'} | "
-                f"{pct(mean(e['write_wrong'] for e in xs)) if spec['add'] else 'n/a'} |")
+                f"{pct(mean(e['write_wrong'] for e in xs)) if spec['add'] else 'n/a'} | "
+                f"{pct(mean(off_gap(e) for e in xs)) if spec['add'] else 'n/a'} |")
             rows.append(dict(table="process", variant=v, rmode=rm, condition=c, n=len(xs),
                              tool_calls=mean(e["n_tool_calls"] for e in xs),
                              saw_source=mean(e["saw_source"] for e in xs),
