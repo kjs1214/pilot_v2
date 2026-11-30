@@ -107,7 +107,7 @@ class KBView:
         extra = sorted({t[1] for ts in self.added.values() for t in ts} - set(rels))
         return rels + extra
 
-    def lookup(self, entity: str) -> str:
+    def lookup(self, entity: str, tag_added: bool = True) -> str:
         names = self.kb.resolve(entity) or [n for n in self.added if norm(n) == norm(entity)]
         if not names:
             sug = self.kb.suggest(entity)
@@ -122,12 +122,54 @@ class KBView:
                 lines.append(f'"{name}" is in the KB but has no triples as subject.')
                 continue
             for t in ts:
-                tag = " [added]" if t in self.added.get(name, []) else ""
+                tag = " [added]" if tag_added and t in self.added.get(name, []) else ""
                 lines.append(fmt(t) + tag)
         return "\n".join(lines)
 
     def add(self, subject: str, relation: str, obj: str) -> tuple:
         names = self.kb.resolve(subject) or [n for n in self.added if norm(n) == norm(subject)]
+        name = names[0] if names else subject.strip()
+        t = (name, relation.strip(), obj.strip())
+        if t not in self.added[name]:
+            self.added[name].append(t)
+        return t
+
+
+class EmptyView:
+    """A KB the agent fills from nothing (condition s2). Same interface as KBView, no base facts:
+    the 2Wiki KB is not consulted, so a name is whatever the agent wrote."""
+
+    def __init__(self, kb: KnowledgeBase):
+        self.kb = kb
+        self.deleted = frozenset()
+        self.removed = frozenset()
+        self.added: dict[str, list[tuple]] = defaultdict(list)
+
+    def visible(self, subject: str) -> list[tuple]:
+        return list(self.added.get(subject, []))
+
+    def schema(self) -> list[str]:
+        rels = list(self.kb.relations)
+        extra = sorted({t[1] for ts in self.added.values() for t in ts} - set(rels))
+        return rels + extra
+
+    def _names(self, entity: str) -> list[str]:
+        q = norm(entity)
+        exact = [n for n in self.added if norm(n) == q]
+        if exact or len(q) < 4:
+            return exact
+        return [n for n in self.added if q in norm(n) or norm(n) in q]
+
+    def lookup(self, entity: str, tag_added: bool = True) -> str:
+        names = self._names(entity)
+        if not names:
+            have = "; ".join(list(self.added)[:10])
+            return f'Nothing recorded about "{entity}" yet.' + (f" Recorded subjects: {have}" if have else
+                                                               " The KB is empty.")
+        return "\n".join(fmt(t) for name in names for t in self.added[name])
+
+    def add(self, subject: str, relation: str, obj: str) -> tuple:
+        names = self._names(subject)
         name = names[0] if names else subject.strip()
         t = (name, relation.strip(), obj.strip())
         if t not in self.added[name]:

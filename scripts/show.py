@@ -45,11 +45,22 @@ def main():
         print(f"gap={' | '.join(e['gap'])} | ?   fill={e['gold_fill']!r}   "
               f"acted on={e.get('gap_statement')!r} ({'right' if e.get('gap_detected') else 'wrong/none'})  "
               f"saw value={e['saw_source']}")
+        if e.get("two_phase"):
+            print(f"two-phase: KB completed={e.get('kb_complete')}  stage 1 ended={e.get('aug_end')} "
+                  f"({e.get('aug_calls')} calls)  stage 2 calls={e.get('ans_calls')}")
         for w in e["writes"]:
             print(f"  write: {w['subject']} | {w['relation']} | {w['object']}  "
-                  f"accepted={w['accepted']} on_gap={w.get('on_gap')} correct={w.get('correct')}")
+                  f"accepted={w['accepted']} on_gap={w.get('on_gap')} correct={w.get('correct')} {w.get('message', '')}")
+        for n in e.get("notes") or []:
+            print(f"  note: {n['text'][:110]}  accepted={n['accepted']} {n.get('message', '')}")
+        if e.get("messages"):
+            print("======== stage 1: augment" if e.get("two_phase") else "", end="\n" if e.get("two_phase") else "")
         for m in (e.get("messages") or [])[1:]:
             print(f"--- {m['role']}\n{m['content'][:a.chars]}")
+        if e.get("answer_messages"):
+            print("======== stage 2: answer from the KB only")
+            for m in e["answer_messages"][1:]:
+                print(f"--- {m['role']}\n{m['content'][:a.chars]}")
         shown += 1
         if shown >= a.limit:
             break

@@ -15,6 +15,11 @@ from kbgap.pipeline import read_jsonl  # noqa: E402
 from kbgap.prompts import CONDITIONS  # noqa: E402
 
 
+def mean(xs):
+    xs = list(xs)
+    return sum(xs) / len(xs) if xs else 0.0
+
+
 def acc(e):
     return float(e["em"] > 0 or e["contains"] > 0 or e.get("alias", 0) > 0)
 
@@ -70,8 +75,15 @@ def main():
             continue
         if not spec["search"]:
             check(f"condition {c}: no search calls", all(e["calls"].get("search", 0) == 0 for e in xs))
-        if not spec["add"]:
+        if not spec["add"] and spec.get("augment") != "oracle":
             check(f"condition {c}: no KB writes", all(not e["writes"] for e in xs))
+        if spec.get("two_phase"):
+            check(f"condition {c}: the answer stage sees no passage",
+                  all(not any("[P" in m["content"] for m in (e.get("answer_messages") or []) if m["role"] == "user")
+                      for e in xs))
+            check(f"condition {c}: the answer stage uses kb_lookup only",
+                  all(set(e.get("ans_calls_detail", {})) <= {"kb_lookup"} for e in xs))
+            check(f"condition {c}: the augment stage never answers", all(e.get("aug_end") != "answered" for e in xs))
     gap = [e for e in eps if CONDITIONS[e["condition"]]["gap"] and e["gap_stated"]]
     if gap:
         check("named gaps are scored as the deleted fact", all(e["gap_detected"] for e in gap),
@@ -85,6 +97,51 @@ def main():
         share = k / (2 * len(sel))
         check("K probe separates known from unknown facts (the oracle knows about half)", 0.2 <= share <= 0.8,
               f"K+ share {share:.2f}")
+    for c in ("s0", "s1", "s2"):
+        xs = by.get(c, [])
+        if not xs:
+            continue
+        rp = [e for e in xs if e["rmode"] == "R+"]
+        check(f"condition {c}: one R+ episode per question (no gap type without a KB)",
+              len({e["qid"] for e in rp}) == len(rp), f"{len(rp)} episodes, {len({e['qid'] for e in rp})} questions")
+        check(f"condition {c}: no gap type C under R- (it blocks the same passages as A)",
+              not any(e["rmode"] == "R-" and e["variant"] == "C" for e in xs))
+        check(f"condition {c}: R+ is solvable by search alone", rp and mean(acc(e) for e in rp) >= 0.7,
+              f"acc {mean(acc(e) for e in rp):.2f}" if rp else "no episodes")
+        if c != "s2":
+            check(f"condition {c}: never calls the KB", all(not e["calls"].get("kb_lookup") for e in xs))
+        if c == "s1":
+            good = [e for e in rp if acc(e)]
+            check("s1: correct answers come with both facts noted",
+                  all(e["noted_bridge"] and e["noted_answer"] for e in good),
+                  f"{sum(e['noted_bridge'] and e['noted_answer'] for e in good)} of {len(good)}")
+        if c == "s2":
+            # the gold policy does not read cut passages, so some of its writes are refused; what must
+            # hold is that the bookkeeping agrees with the accepted writes
+            flags = sum(e["wrote_hop1"] + e["wrote_hop2"] for e in rp)
+            writes = sum(sum(1 for w in e["writes"] if w["accepted"] and w.get("on_chain")) for e in rp)
+            check("s2: recorded-hop flags agree with the accepted chain writes", flags == writes,
+                  f"{flags} flags, {writes} accepted chain writes")
+            both = sum(e["wrote_hop1"] and e["wrote_hop2"] for e in rp)
+            check("s2: both chain facts end up in the empty KB for a good share of questions",
+                  both >= 0.4 * len(rp), f"{both} of {len(rp)}")
+            check("s2: the KB starts empty (kb_mode recorded)", all(e["kb_mode"] == "empty" for e in xs))
+    if "kN" in by:
+        check("kN: an unrepaired KB never yields the answer in the answer stage",
+              sum(acc(e) for e in by["kN"]) == 0, f"{sum(acc(e) for e in by['kN']):.0f} correct of {len(by['kN'])}")
+    if "kO" in by:
+        ko = [e for e in by["kO"] if e["rmode"] == "R+"]
+        check("kO: with the deleted fact inserted, the answer stage answers from the KB (incl. new relations in C)",
+              ko and all(acc(e) for e in ko), f"{sum(acc(e) for e in ko):.0f} of {len(ko)}")
+    two = [e for e in eps if CONDITIONS[e["condition"]].get("augment") == "agent"
+           and CONDITIONS[e["condition"]]["add"] == "verified"]
+    if two:
+        agree = sum(bool(acc(e)) == bool(e["kb_complete"]) for e in two)
+        check("two-phase: answered correctly exactly when the deleted fact was written (gold policy)",
+              agree == len(two), f"{agree} of {len(two)}")
+        rm = [e for e in two if e["rmode"] == "R-"]
+        check("two-phase, R-: no completed KB without a source passage", not any(e["kb_complete"] for e in rm),
+              f"{sum(e['kb_complete'] for e in rm)} of {len(rm)}")
     keys = [(e["key"], e["condition"]) for e in eps]
     check("no duplicate episodes", len(keys) == len(set(keys)))
     print("SELFCHECK", "PASSED" if ok else "FAILED")

@@ -24,6 +24,10 @@ export MAX_LEN=${MAX_LEN:-16384}
 export GPU_MEM=${GPU_MEM:-0.92}
 export NO_THINKING=${NO_THINKING:-1}                # 1: disable Qwen3-style <think> blocks
 export WORKERS=${WORKERS:-32}                       # concurrent episodes
+export TOPK=${TOPK:-5}                              # passages per search (Search-R1 standard: 3)
+export JUDGE_CANDIDATES=${JUDGE_CANDIDATES:-4}      # candidate source passages judged per fact at selection
+export FREE_WRITES=${FREE_WRITES:-}                 # 1 = kb_add / note_add do not use up the tool budget
+export WIKI18_DIR=${WIKI18_DIR:-$WORK/wiki18}       # Search-R1 corpus + E5 index (scripts/get_wiki18.py)
 TAG=${TAG:-$(basename "$SERVED_NAME" | tr '[:upper:]' '[:lower:]')}
 export TAG
 

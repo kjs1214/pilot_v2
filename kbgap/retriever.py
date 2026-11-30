@@ -82,3 +82,36 @@ class PhraseIndex:
         if not objs:
             return set()
         return {i for i in objs if any(s in self.texts[i] for s in subj_forms)}
+
+
+class MentionIndex:
+    """Which passages of a large corpus mention which surface forms.
+
+    Built by one scan of the corpus for the forms that are needed (scripts/prepare_wiki18.py),
+    so it offers the same questions as PhraseIndex without holding the corpus in memory.
+    postings: {normalized form: sorted numpy array of passage ids}"""
+
+    def __init__(self, postings: dict):
+        self.post = postings
+        self._cache: dict = {}
+
+    def _union(self, forms):
+        import numpy as np
+        key = frozenset(forms)
+        if key not in self._cache:          # the same entity is asked about for several gap types
+            arrs = [self.post[f] for f in key if f in self.post and len(self.post[f])]
+            self._cache[key] = (np.unique(np.concatenate(arrs)) if arrs else np.empty(0, dtype=np.int64))
+        return self._cache[key]
+
+    def count_any(self, forms) -> int:
+        return int(len(self._union(forms)))
+
+    def containing_any(self, forms) -> set[int]:
+        return set(int(i) for i in self._union(forms))
+
+    def both(self, subj_forms, obj_forms) -> set[int]:
+        import numpy as np
+        a, b = self._union(subj_forms), self._union(obj_forms)
+        if not len(a) or not len(b):
+            return set()
+        return set(int(i) for i in np.intersect1d(a, b, assume_unique=True))

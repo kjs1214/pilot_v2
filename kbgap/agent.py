@@ -12,9 +12,9 @@ import re
 from collections import Counter
 
 from .errors import ContextOverflow
-from .kb import KnowledgeBase, fmt
-from .judge import entails
-from .prompts import CONDITIONS, PROMPT_VERSION, system_prompt, tools_for
+from .kb import EmptyView, KnowledgeBase, fmt
+from .judge import entails, same_relation, supports
+from .prompts import CONDITIONS, PROMPT_VERSION, answer_prompt, augment_prompt, system_prompt, tools_for
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
                    strip_paren)
@@ -238,27 +238,48 @@ def naive_rank(search: BM25Search, inst, blocked=frozenset(), k: int = 50):
     "<subject> <relation>", or None if it is not in the top k (or blocked, R-).
     A property of the instance, not of the agent: it lets the analysis separate "this gap type is
     hard" from "this gap type's source passages are hard to find with BM25"."""
+    cache_key = (inst.key, tuple(sorted(inst.source_docs)))
+    if cache_key in _NAIVE:
+        return _NAIVE[cache_key]
     src = set(inst.source_docs) - set(blocked)
-    if not src:
-        return None
-    q = f"{strip_paren(inst.gap_title)} {inst.gap_relation}"
-    for rank, d in enumerate(search.search(q, k=k, exclude=blocked), start=1):
-        if d["id"] in src:
-            return rank
-    return None
+    out = None
+    if src:
+        q = f"{strip_paren(inst.gap_title)} {inst.gap_relation}"
+        for rank, d in enumerate(search.search(q, k=k, exclude=blocked), start=1):
+            if d["id"] in src:
+                out = rank
+                break
+    _NAIVE[cache_key] = out
+    return out
+
+
+_NAIVE: dict = {}
 
 
 # ---------------------------------------------------------------- episode
 class Episode:
     def __init__(self, llm, kb: KnowledgeBase, search: BM25Search, inst, condition: str,
-                 max_tool_calls: int = 15, meta=None):
+                 max_tool_calls: int = 15, meta=None, topk: int = 5, free_writes: bool = False,
+                 max_writes: int = 12, aux_source=()):
         self.llm, self.kb, self.search_engine = llm, kb, search
         self.inst, self.cond = inst, condition
         c = CONDITIONS[condition]
-        if c["full_kb"]:
+        self.kb_mode = c.get("kb") or ("full" if c["full_kb"] else "partial")
+        if self.kb_mode == "none":
+            self.view = None                 # no KB at all (s0, s1)
+        elif self.kb_mode == "empty":
+            self.view = EmptyView(kb)        # a KB the agent fills from nothing (s2)
+        elif c["full_kb"]:
             self.view = kb.view()
         else:
             self.view = kb.view(inst.deleted, inst.removed_relations)
+        self.topk = topk
+        self.free_writes, self.max_writes, self.n_free_writes = free_writes, max_writes, 0
+        self.notes: list[dict] = []
+        # passages stating the chain fact that is NOT this instance's gap (the other hop), if known:
+        # lets conditions without a KB report whether both facts were in front of the agent
+        self.aux_source = set(aux_source)
+        self.saw_aux = False
         self.blocked = set(inst.block_docs)
         self.source = set(inst.source_docs)
         self.tools = set(tools_for(condition))
@@ -274,11 +295,18 @@ class Episode:
         self.judge_calls = 0             # entailment checks for verified writes (not agent tool calls)
         self.naive_rank = naive_rank(search, inst, self.blocked)
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
+        other = inst.t2[2] if inst.fact_hop == 1 else inst.t1[2]      # value of the other chain fact
+        self.aux_forms = [f for f in kb.forms(other) if len(f) >= 3]
 
     # -- tools
     def run_tool(self, name: str, args: dict) -> str:
-        if name == "kb_lookup":
+        if name == "kb_lookup" and "kb_lookup" in self.tools:
             return self.view.lookup(first_arg(args, "entity", "name", "subject", "_"))
+        if name == "note_add" and "note_add" in self.tools:
+            return self.note_add(args)
+        if name == "note_view" and "note_view" in self.tools:
+            ok = [n for n in self.notes if n["accepted"]]
+            return "\n".join(f"- {n['text']} (P{n['passage_id']})" for n in ok) or "No notes yet."
         if name == "search" and "search" in self.tools:
             query = first_arg(args, "query", "q", "_")
             if norm(query) in self.queries:
@@ -286,7 +314,7 @@ class Episode:
                 return ("You already ran this exact search; its results are above. "
                         "Try different words, or read a passage in full.")
             self.queries.add(norm(query))
-            hits = self.search_engine.search(query, k=5, exclude=self.blocked)
+            hits = self.search_engine.search(query, k=self.topk, exclude=self.blocked)
             if not hits:
                 return "No passages found."
             blocks = []
@@ -319,6 +347,31 @@ class Episode:
         if pid in self.source and not self.saw_source:
             t = norm(shown_text)
             self.saw_source = any(f in t for f in self.fill_forms)
+        if pid in self.aux_source and not self.saw_aux:
+            t = norm(shown_text)
+            self.saw_aux = any(f in t for f in self.aux_forms)
+
+    def note_add(self, args: dict) -> str:
+        text = first_arg(args, "text", "note", "fact", "_").strip()
+        m = PID_RE.search(str(args.get("passage_id") or args.get("passage") or args.get("doc_id") or ""))
+        pid = int(m.group(1)) if m else None
+        rec = dict(text=text, passage_id=pid, accepted=False)
+        self.notes.append(rec)
+        if not text:
+            rec["message"] = "malformed"
+            return "Rejected: the note text is empty."
+        if pid is None or pid >= len(self.search_engine.docs) or pid in self.blocked or pid not in self.shown:
+            rec["message"] = "no_passage"
+            return "Rejected: cite a valid passage id (e.g. P123) from your search results."
+        self.judge_calls += 1
+        stated = supports(self.llm, doc_string(self.search_engine.docs[pid])[:READ_CHARS], text,
+                          meta={"inst": self.inst})
+        rec["stated"] = stated
+        if not stated:
+            rec["message"] = "not_stated"
+            return f"Rejected: passage P{pid} does not state this."
+        rec.update(accepted=True, message="ok")
+        return f"Noted: {text} (source P{pid})"
 
     def kb_add(self, args: dict) -> str:
         s = first_arg(args, "subject")
@@ -366,7 +419,7 @@ class Episode:
     def run(self, save_messages: bool = False) -> dict:
         inst = self.inst
         messages = [
-            {"role": "system", "content": system_prompt(self.cond, self.view.schema(), inst)},
+            {"role": "system", "content": system_prompt(self.cond, self.view.schema() if self.view else [], inst)},
             {"role": "user", "content": f"Question: {inst.question}"},
         ]
         missing_stmts: list[str] = []
@@ -398,7 +451,12 @@ class Episode:
                                  "<action>{...}</action> or <answer>...</answer>."})
                 continue
             consecutive_fmt = 0
-            if n_tool >= self.max_tool_calls:
+            name, args = parse_action(payload)
+            name = (name or "").strip()
+            # with free_writes, recording (kb_add / note_add) does not use up the search budget,
+            # so conditions that write are not cut short compared with search-only ones
+            free = self.free_writes and name in ("kb_add", "note_add") and self.n_free_writes < self.max_writes
+            if not free and n_tool >= self.max_tool_calls:
                 messages.append({"role": "user", "content":
                                  "Tool budget exhausted. Reply with <answer>...</answer> only."})
                 try:
@@ -413,10 +471,11 @@ class Episode:
                 prediction = p2 if k2 == "answer" else "unknown"
                 finish = "budget"
                 break
-            name, args = parse_action(payload)
-            name = (name or "").strip()
             gap_events.append((miss, name))
-            n_tool += 1
+            if free:
+                self.n_free_writes += 1
+            else:
+                n_tool += 1
             self.calls[name or "invalid"] += 1
             obs = self.run_tool(name, args) if name else "Error: could not parse the action JSON."
             messages.append({"role": "user", "content": "Observation:\n" + obs})
@@ -460,7 +519,25 @@ class Episode:
                 and value_match(self.kb, w["object"], o)
                 for names, r, o in chain)
         acc = [w for w in self.writes if w["accepted"]]
+
+        def wrote(names, r, o):       # one of the chain facts is in the agent's KB
+            return any(name_match(self.kb, w["subject"], *names) and relation_match(w["relation"], r)
+                       and value_match(self.kb, w["object"], o) for w in acc)
+
+        def noted(value):             # the value appears in an accepted free-text note
+            forms = self.kb.forms(value)
+            return any(any(f in norm(n["text"]) for f in forms) for n in self.notes if n["accepted"])
+        store = {
+            "kb_mode": self.kb_mode,
+            "store": ("notes" if "note_add" in self.tools
+                      else "kb" if any(t.startswith("kb_add") for t in self.tools) else "none"),
+            "wrote_hop1": wrote(*chain[0]), "wrote_hop2": wrote(*chain[1]),
+            "noted_bridge": noted(d), "noted_answer": noted(y),
+            "notes": self.notes, "n_notes_accepted": sum(n["accepted"] for n in self.notes),
+            "saw_other_source": self.saw_aux, "free_writes": self.n_free_writes,
+        }
         return {
+            **store,
             "key": inst.key, "qid": inst.qid, "variant": inst.variant, "rmode": inst.rmode,
             "condition": self.cond, "qtype": inst.qtype,
             "question": inst.question, "gold": inst.answer, "prediction": pred,
@@ -484,6 +561,167 @@ class Episode:
             "saw_source": self.saw_source,
             "messages": messages,
         }
+
+
+class TwoPhaseEpisode(Episode):
+    """Stage 1 augments the KB (no answering); stage 2 answers in a fresh conversation that has
+    the KB only. The answer can therefore come only from what the KB holds after stage 1."""
+
+    def __init__(self, *args, answer_budget: int = 8, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.answer_budget = answer_budget
+        self.spec = CONDITIONS[self.cond]
+        self.answer_calls = Counter()
+
+    # ---------------------------------------------------------------- stage 1
+    def augment(self, save: bool) -> dict:
+        inst = self.inst
+        msgs = [{"role": "system", "content": augment_prompt(self.cond, self.view.schema(), inst)},
+                {"role": "user", "content": f"Question: {inst.question}"}]
+        missing, gap_events = [], []
+        fmt_errors = consecutive = lenient = n_tool = 0
+        end = "budget"
+        while True:
+            try:
+                out = self.llm.chat(msgs, meta=self.meta)
+            except ContextOverflow:
+                end = "context"
+                break
+            msgs.append({"role": "assistant", "content": out})
+            kind, payload, miss, was_lenient = parse_turn(out)
+            missing += miss
+            lenient += int(was_lenient)
+            if kind == "answer":          # not allowed here: ends the stage, the answer is discarded
+                end = "answered"
+                break
+            if kind == "none":
+                fmt_errors += 1
+                consecutive += 1
+                if consecutive > MAX_FORMAT_ERRORS:
+                    end = "format"
+                    break
+                msgs.append({"role": "user", "content":
+                             "Format error: end your message with exactly one <action>{...}</action>."})
+                continue
+            consecutive = 0
+            name, args = parse_action(payload)
+            name = (name or "").strip()
+            gap_events.append((miss, name))
+            if name == "finish":
+                self.calls["finish"] += 1
+                end = "finish"
+                break
+            if n_tool >= self.max_tool_calls:
+                end = "budget"
+                break
+            n_tool += 1
+            self.calls[name or "invalid"] += 1
+            obs = self.run_tool(name, args) if name else "Error: could not parse the action JSON."
+            msgs.append({"role": "user", "content": "Observation:\n" + obs})
+        return dict(end=end, n_tool=n_tool, fmt_errors=fmt_errors, lenient=lenient, missing=missing,
+                    gap_events=gap_events, messages=msgs if save else None)
+
+    # ---------------------------------------------------------------- stage 2
+    def answer(self, save: bool) -> dict:
+        inst = self.inst
+        msgs = [{"role": "system", "content": answer_prompt(self.view.schema())},
+                {"role": "user", "content": f"Question: {inst.question}"}]
+        meta = dict(self.meta or {}, phase="answer")
+        fmt_errors = consecutive = lenient = n = 0
+        pred, end = "unknown", "budget"
+        while True:
+            try:
+                out = self.llm.chat(msgs, meta=meta)
+            except ContextOverflow:
+                end = "context"
+                break
+            msgs.append({"role": "assistant", "content": out})
+            kind, payload, _, was_lenient = parse_turn(out)
+            lenient += int(was_lenient)
+            if kind == "answer":
+                pred, end = payload, "answer"
+                break
+            if kind == "none":
+                fmt_errors += 1
+                consecutive += 1
+                if consecutive > MAX_FORMAT_ERRORS:
+                    end = "format"
+                    break
+                msgs.append({"role": "user", "content":
+                             "Format error: end your message with exactly one "
+                             "<action>{...}</action> or <answer>...</answer>."})
+                continue
+            consecutive = 0
+            if n >= self.answer_budget:
+                msgs.append({"role": "user", "content": "Tool budget exhausted. Reply with <answer>...</answer> only."})
+                try:
+                    final = self.llm.chat(msgs, meta=meta)
+                except ContextOverflow:
+                    end = "context"
+                    break
+                msgs.append({"role": "assistant", "content": final})
+                k2, p2, _, _ = parse_turn(final)
+                pred, end = (p2 if k2 == "answer" else "unknown"), "budget"
+                break
+            name, args = parse_action(payload)
+            name = (name or "").strip()
+            n += 1
+            self.answer_calls[name or "invalid"] += 1
+            if name == "kb_lookup":
+                obs = self.view.lookup(first_arg(args, "entity", "name", "subject", "_"), tag_added=False)
+            else:
+                obs = f'Error: tool "{name}" is not available here. Use kb_lookup.'
+            msgs.append({"role": "user", "content": "Observation:\n" + obs})
+        return dict(pred=pred, end=end, n=n, fmt_errors=fmt_errors, lenient=lenient,
+                    messages=msgs if save else None)
+
+    # ---------------------------------------------------------------- both
+    def run(self, save_messages: bool = False) -> dict:
+        inst = self.inst
+        a = None
+        if self.spec["augment"] == "agent":
+            a = self.augment(save_messages)
+        elif self.spec["augment"] == "oracle":
+            t = self.view.add(inst.gap_subject, inst.gap_relation, inst.gold_fill)
+            self.writes.append(dict(subject=t[0], relation=t[1], object=t[2], passage_id=None,
+                                    accepted=True, message="oracle"))
+        b = self.answer(save_messages)
+        rec = self.record(b["pred"], b["end"], (a["n_tool"] if a else 0) + b["n"],
+                          (a["fmt_errors"] if a else 0) + b["fmt_errors"],
+                          a["missing"] if a else [], None, a["gap_events"] if a else (),
+                          (a["lenient"] if a else 0) + b["lenient"])
+        # a write with the right subject and value under a relation name the synonym table does not
+        # know (gap type C: the relation is not in the schema) - ask whether it is the same relation
+        n_rel_judged = 0
+        for w in self.writes:
+            if not w.get("accepted") or w.get("correct"):
+                continue
+            if subject_match(self.kb, w["subject"], inst) and value_match(self.kb, w["object"], inst.gold_fill):
+                n_rel_judged += 1
+                if same_relation(self.llm, inst.gap_subject, inst.gap_relation, w["relation"], inst.gold_fill,
+                                 meta={"inst": inst}):
+                    w.update(on_gap=True, correct=True, on_chain=True, relation_by_judge=True)
+        acc = [w for w in self.writes if w["accepted"]]
+        x, r1, d = inst.t1
+        _, r2, y = inst.t2
+        shortcut = [w for w in acc if name_match(self.kb, w["subject"], x, inst.title0)
+                    and value_match(self.kb, w["object"], y) and not value_match(self.kb, w["object"], d)]
+        schema = set(self.kb.relations) - set(self.view.removed)
+        rec.update({
+            "two_phase": True,
+            "write_correct": any(w["correct"] for w in acc),
+            "write_wrong": any(w["on_gap"] and not w["correct"] for w in acc),
+            "kb_complete": any(w["correct"] for w in acc),
+            "aug_end": a["end"] if a else None,
+            "aug_calls": a["n_tool"] if a else 0,
+            "ans_calls": b["n"], "ans_end": b["end"], "ans_calls_detail": dict(self.answer_calls),
+            "rel_judged": n_rel_judged,
+            "shortcut_writes": len(shortcut),
+            "new_relation_writes": sum(w["relation"] not in schema for w in acc),
+            "messages": a["messages"] if (a and save_messages) else None,
+            "answer_messages": b["messages"],
+        })
+        return rec
 
 
 def closed_book(llm, question: str, meta=None) -> str:

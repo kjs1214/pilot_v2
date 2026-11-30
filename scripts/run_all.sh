@@ -64,6 +64,7 @@ episodes () {   # out_dir n seed conditions [extra run_pilot.py args...]
   "$PY" scripts/run_pilot.py --data-dir "$DATA_DIR" --out "$out" --model "$SERVED_NAME" \
     --base-url "http://localhost:$PORT/v1" --n "$n" --seed "$seed" --conditions "$conds" \
     --variants "$VARIANTS" --rmodes "$RMODES" --workers "$WORKERS" --save-messages \
+    --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" ${FREE_WRITES:+--free-writes} \
     ${think[@]+"${think[@]}"} "$@"
   echo "[$(ts)] finished $out in $(( SECONDS - t0 ))s"
 }
@@ -77,13 +78,21 @@ exclude_dev () {   # dev questions never enter mini/pilot: by seed (works on a f
   echo "$out"
 }
 
-report () {   # the summary is printed too, so it is readable from the job log
-  if [ -s "$RUN/repeat/episodes.jsonl" ]; then
-    "$PY" scripts/analyze.py "$RUN/pilot" --repeat-dir "$RUN/repeat"
-  else
-    "$PY" scripts/analyze.py "$RUN/pilot"
+summaries () {   # run_dir [repeat_dir]: the ladder summary and, if present, the two-phase summary
+  local d=$1 rep=()
+  [ -n "${2:-}" ] && [ -s "$2/episodes.jsonl" ] && rep=(--repeat-dir "$2")
+  if grep -q -m1 -E '"condition": "(0|0s|1|2|2a|2b|2r|2p|3|3h|G)"' "$d/episodes.jsonl" 2>/dev/null; then
+    "$PY" scripts/analyze.py "$d" ${rep[@]+"${rep[@]}"} || echo "[report] ladder summary failed"
+    echo "[report] saved: $d/summary.md"
   fi
-  echo "[report] saved: $RUN/pilot/summary.md"
+  if grep -q -m1 '"two_phase": true' "$d/episodes.jsonl" 2>/dev/null; then
+    "$PY" scripts/analyze_kb.py "$d" ${rep[@]+"${rep[@]}"} || echo "[report] two-phase summary failed"
+    echo "[report] saved: $d/summary_kb.md"
+  fi
+}
+
+report () {   # the summary is printed too, so it is readable from the job log
+  summaries "$RUN/pilot" "$RUN/repeat"
 }
 
 case "$PHASE" in dev|mini|pilot|repeat) ensure_ready;; esac
@@ -92,7 +101,8 @@ case "$PHASE" in
   oracle)
     rm -rf "$RUNS_DIR/_oracle"
     "$PY" scripts/run_pilot.py --data-dir "$DATA_DIR" --out "$RUNS_DIR/_oracle" --oracle \
-      --n "${N_ORACLE:-30}" --rmodes R+,R- --workers 4 --batch 32 --save-messages > "$LOG_DIR/oracle_run.log" 2>&1 \
+      --n "${N_ORACLE:-30}" --rmodes R+,R- --workers 4 --batch 32 --save-messages \
+      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s1,s2 > "$LOG_DIR/oracle_run.log" 2>&1 \
       || { tail -n 30 "$LOG_DIR/oracle_run.log"; exit 1; }
     "$PY" scripts/analyze.py "$RUNS_DIR/_oracle" > /dev/null
     "$PY" scripts/selfcheck.py "$RUNS_DIR/_oracle" --data-dir "$DATA_DIR"
@@ -103,13 +113,14 @@ case "$PHASE" in
     fi
     start_llm
     episodes "$RUN/dev" "$N_DEV" "$DEV_SEED" "$CONDITIONS"
-    "$PY" scripts/analyze.py "$RUN/dev"
-    echo "[dev] saved: $RUN/dev/summary.md   <- read section 2 (compliance) first"
-    # transcripts straight into the log: failures in 2 and 3, and runs that hit the tool budget
-    "$PY" scripts/show.py "$RUN/dev" --condition 2 --wrong --limit 1 --chars 600 || true
-    "$PY" scripts/show.py "$RUN/dev" --condition 3 --wrong --limit 2 --chars 600 || true
+    summaries "$RUN/dev"
+    echo "[dev] read the compliance section first"
+    # transcripts straight into the log: failures, and runs that hit the tool budget
+    for c in ${CONDITIONS//,/ }; do
+      case "$c" in 2|3|kV|kH|s0|s2) "$PY" scripts/show.py "$RUN/dev" --condition "$c" --wrong --limit 1 --chars 500 || true;; esac
+    done
     "$PY" scripts/show.py "$RUN/dev" --finish budget --limit 1 --chars 400 || true
-    echo "[dev] more transcripts:  $PY scripts/show.py $RUN/dev --condition 3 --wrong --limit 5"
+    echo "[dev] more transcripts:  $PY scripts/show.py $RUN/dev --condition <cond> --wrong --limit 5"
     ;;
   mini)
     start_llm

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import dataclasses  # noqa: E402
 
-from kbgap.agent import Episode, closed_book  # noqa: E402
+from kbgap.agent import Episode, TwoPhaseEpisode, closed_book  # noqa: E402
 from kbgap.judge import entails  # noqa: E402
 from kbgap.retriever import doc_string  # noqa: E402
 from kbgap.pipeline import load_workspace, read_jsonl, write_jsonl  # noqa: E402
@@ -62,7 +62,7 @@ def select_one(ws, llm, qid, args):
             inst = insts[(v, "R+")]
             fact = (inst.gap_subject, inst.gap_relation, inst.gold_fill)
             ok = []
-            for pid in list(inst.source_docs)[:4]:
+            for pid in list(inst.source_docs)[:args.judge_candidates]:
                 key = (fact, pid)
                 if key not in cache:
                     cache[key] = entails(llm, doc_string(ws.search.docs[pid])[:4000], *fact,
@@ -77,7 +77,7 @@ def select_one(ws, llm, qid, args):
             rec["not_stated"] = [v for v, ok in stated.items() if not ok]
             return rec
     ep = Episode(llm, ws.kb, ws.search, a, "0", args.max_tool_calls,
-                 meta={"inst": a, "condition": "0"}).run()
+                 meta={"inst": a, "condition": "0"}, topk=args.topk).run()
     rec["full_kb"] = ep["prediction"]
     rec["full_kb_calls"] = ep["n_tool_calls"]
     if not correct(ep["prediction"], a.answer, ws.kb):
@@ -160,19 +160,34 @@ def stage2(ws, llm, args, selected):
                     inst = dataclasses.replace(inst, source_docs=list(stated))
                 hop = "hop2" if v == "B" else "hop1"
                 k = (sel[f"k_{hop}"], sel.get(f"k_votes_{hop}"))
+                other = "B" if v in ("A", "C") else "A"        # the other chain fact's stated passages
+                aux = tuple((sel.get("stated_pids") or {}).get(other) or ()) if rm == "R+" else ()
                 for c in args.conditions:
-                    if CONDITIONS[c]["full_kb"] and v != args.variants[0]:
+                    spec = CONDITIONS[c]
+                    if spec["full_kb"] and v != args.variants[0]:
                         continue          # nothing is deleted there: one copy per question is enough
+                    if spec.get("kb") in ("none", "empty"):
+                        # no pre-existing KB, so the gap type only matters through what R- blocks:
+                        # R+ once per question; R- for A and B (C blocks the same passages as A)
+                        if (rm == "R+" and v != args.variants[0]) or (rm == "R-" and v == "C"):
+                            continue
                     if (inst.key, c) not in done:
-                        jobs.append((inst, c, k))
+                        jobs.append((inst, c, k, aux))
     print(f"[episodes] {len(jobs)} to run ({len(done)} already done)", flush=True)
 
     def run(job):
-        inst, c, k = job
-        r = Episode(llm, ws.kb, ws.search, inst, c, args.max_tool_calls,
-                    meta={"inst": inst, "condition": c}).run(save_messages=args.save_messages)
+        inst, c, k, aux = job
+        opts = dict(meta={"inst": inst, "condition": c}, topk=args.topk, free_writes=args.free_writes,
+                    aux_source=aux)
+        if CONDITIONS[c].get("two_phase"):
+            ep = TwoPhaseEpisode(llm, ws.kb, ws.search, inst, c, args.max_tool_calls,
+                                 answer_budget=args.answer_budget, **opts)
+        else:
+            ep = Episode(llm, ws.kb, ws.search, inst, c, args.max_tool_calls, **opts)
+        r = ep.run(save_messages=args.save_messages)
         r["k_known"], r["k_votes"] = k
         r["model"] = args.model
+        r["topk"], r["retriever"] = args.topk, type(ws.search).__name__
         return r
 
     t0, n, failed = time.time(), 0, 0
@@ -210,6 +225,12 @@ def main():
     ap.add_argument("--variants", default="A,B,C")
     ap.add_argument("--rmodes", default="R+", help="R+, R- or R+,R-")
     ap.add_argument("--max-tool-calls", type=int, default=15)
+    ap.add_argument("--answer-budget", type=int, default=8, help="KB lookups in the answer stage (two-phase)")
+    ap.add_argument("--topk", type=int, default=5, help="passages per search (Search-R1 uses 3)")
+    ap.add_argument("--free-writes", action="store_true",
+                    help="kb_add / note_add do not count against the tool budget")
+    ap.add_argument("--judge-candidates", type=int, default=4,
+                    help="candidate source passages judged per fact at selection")
     ap.add_argument("--k-probes", type=int, default=3,
                     help="phrasings used to decide whether the model already knows a deleted fact")
     ap.add_argument("--workers", type=int, default=16)
@@ -242,6 +263,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     ws = load_workspace(args.data_dir)
+    from kbgap import prompts
+    prompts.configure(topk=args.topk, dense=type(ws.search).__name__.endswith("DenseSearch"))
     if args.oracle:
         from kbgap.oracle import OracleLLM
         llm, args.model = OracleLLM(), "oracle"

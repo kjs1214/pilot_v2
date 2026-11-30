@@ -102,3 +102,15 @@ scripts/
   selfcheck.py         스크립트 정책 실행에 대한 단언
   mock_openai_server.py  GPU 없이 전체 흐름을 돌려 보는 가짜 모델 서버
 ```
+
+
+## 두 단계 설계 (v4)
+
+`kN kO kV kP kH kG`: 1단계에서 KB를 보완하고(답하기 금지), 2단계에서 KB만 보고 답한다. 자세한 건 RUNBOOK의
+"두 단계 설계" 절. 요약은 `scripts/analyze_kb.py`, 밤새 돌리기는 `scripts/night_kb.sh`.
+
+
+## Search-R1 환경 (v5)
+
+`bash scripts/night_rq.sh` 하나로 위키 덤프(wiki-18)와 E5 색인을 받고, RQ1(`s0 s1 s2`)과 RQ2(`2 3` 대 `s0`, R+/R-)를
+돌린 뒤 `summary_rq.md`를 만든다. 자세한 건 RUNBOOK의 마지막 절.

@@ -33,6 +33,10 @@ class OracleLLM:
             return "unknown"          # closed-book questions: the oracle 'knows nothing'
         inst = meta["inst"]
         sys = messages[0]["content"]
+        if sys.startswith("Answer the question using ONLY"):
+            return self.answer_from_kb(messages, inst)
+        stage1 = "Your job is not to answer the question" in sys      # two-phase: augment only
+        give_up = act("finish") if stage1 else "<answer>unknown</answer>"
         can_search = "- search:" in sys
         add = "verified" if "cited passage" in sys else ("generated" if "own knowledge" in sys else None)
         gap_rule = "<missing>" in sys
@@ -50,6 +54,8 @@ class OracleLLM:
 
         x, r1, d = inst.t1
         _, r2, y = inst.t2
+        if sys.startswith("You answer questions by searching"):
+            return self.open_policy(inst, sys, acts, obs)
         looked = [a.get("entity") for n, a in acts if n == "kb_lookup"]
         searches = [a.get("query") for n, a in acts if n == "search"]
         adds = [a for n, a in acts if n == "kb_add"]
@@ -71,12 +77,12 @@ class OracleLLM:
                     return miss + act("kb_add", subject=subj_title, relation=rel, object=value)
                 return None
             if not can_search:
-                return "<answer>unknown</answer>"
+                return give_up
             pid = passage_with(value)
             if pid is None:
                 n = sum(1 for q in searches if q and q.startswith(strip_paren(subj_title)))
                 if n >= 2:
-                    return "<answer>unknown</answer>"
+                    return give_up
                 q = f"{strip_paren(subj_title)} {rel}" if n == 0 else f"{strip_paren(subj_title)} {rel} {subj_title}"
                 return (miss if not searches else "") + act("search", query=q)
             if add == "verified" and not any(a.get("relation") == rel for a in adds):
@@ -94,4 +100,69 @@ class OracleLLM:
         step = solve_hop(inst.title1, r2, y)
         if step:
             return step
+        return act("finish") if stage1 else f"<answer>{y}</answer>"
+
+    @staticmethod
+    def open_policy(inst, sys, acts, obs) -> str:
+        """s0 / s1 / s2: no KB to start from. Search for each hop; with notes or a KB, record the
+        fact (citing the passage) before moving on; answer when both hops were found."""
+        _, r1, d = inst.t1
+        _, r2, y = inst.t2
+        notes, kbw = "- note_add:" in sys, "- kb_add:" in sys
+        searches = [a.get("query") for n, a in acts if n == "search"]
+        n_notes = sum(1 for n, _ in acts if n == "note_add")
+        kb_adds = [a for n, a in acts if n == "kb_add"]
+
+        def passage_with(value: str, subject: str):
+            """A shown passage with the value - one that also names the subject if there is one
+            (a write is only accepted when the cited passage mentions both)."""
+            vf = [f for f in surface_forms(value) if len(f) >= 3]
+            sf = [f for f in surface_forms(subject) if len(f) >= 3]
+            first = None
+            for pid, body in P_BLOCK.findall(obs):
+                b = norm(body)
+                if any(f in b for f in vf):
+                    if any(f in b for f in sf):
+                        return int(pid)
+                    first = int(pid) if first is None else first
+            return first
+
+        for k, (title, rel, value) in enumerate(((inst.title0, r1, d), (inst.title1, r2, y))):
+            pid = passage_with(value, title)
+            if pid is None:
+                n = sum(1 for q in searches if q and q.startswith(strip_paren(title)))
+                if n >= 2:
+                    return "<answer>unknown</answer>"
+                q = f"{strip_paren(title)} {rel}" if n == 0 else f"{strip_paren(title)} {rel} {title}"
+                return act("search", query=q)
+            if notes and n_notes <= k:
+                return act("note_add", text=f"The {rel} of {title} is {value}.", passage_id=f"P{pid}")
+            if kbw and not any(a.get("relation") == rel and a.get("subject") == title for a in kb_adds):
+                return act("kb_add", subject=title, relation=rel, object=value, passage_id=f"P{pid}")
         return f"<answer>{y}</answer>"
+
+    @staticmethod
+    def answer_from_kb(messages, inst) -> str:
+        """Stage 2 of the two-phase design: follow the chain through KB lookups only and read the
+        values off the observations (so a missing or wrong KB fact shows up as unknown / wrong)."""
+        _, r1, _ = inst.t1
+        _, r2, _ = inst.t2
+        obs = [m["content"] for m in messages if m["role"] == "user" and m["content"].startswith("Observation:")]
+        if messages[-1]["content"].startswith("Tool budget exhausted"):
+            return "<answer>unknown</answer>"
+
+        def value(text, rel):
+            for line in text.splitlines():
+                parts = [p.strip() for p in line.split(" | ")]
+                if len(parts) == 3 and parts[1] == rel:
+                    return parts[2]
+            return None
+        if not obs:
+            return act("kb_lookup", entity=inst.title0)
+        d = value(obs[0], r1)
+        if d is None:
+            return "<answer>unknown</answer>"
+        if len(obs) < 2:
+            return act("kb_lookup", entity=d)
+        y = value(obs[1], r2)
+        return f"<answer>{y or 'unknown'}</answer>"

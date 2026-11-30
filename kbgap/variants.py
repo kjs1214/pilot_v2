@@ -115,7 +115,8 @@ class VariantBuilder:
         """Number of passages that mention the entity/value (a popularity proxy)."""
         key = frozenset(forms)
         if key not in self._freq:
-            self._freq[key] = len(self.phrases.containing_any(forms))
+            count = getattr(self.phrases, "count_any", None)
+            self._freq[key] = count(forms) if count else len(self.phrases.containing_any(forms))
         return self._freq[key]
 
     def forms(self, name: str, title: str | None = None) -> set[str]:

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from kbgap.judge import JUDGE_SYSTEM  # noqa: E402
+from kbgap.judge import JUDGE_SYSTEM, REL_SYSTEM  # noqa: E402
 from kbgap.oracle import OracleLLM  # noqa: E402
 from kbgap.pipeline import read_jsonl  # noqa: E402
 from kbgap.variants import Instance  # noqa: E402
@@ -42,7 +42,7 @@ def main():
     oracle = OracleLLM()
 
     def reply(messages):
-        if messages and messages[0]["content"] == JUDGE_SYSTEM:
+        if messages and messages[0]["content"] in (JUDGE_SYSTEM, REL_SYSTEM):
             return "yes"
         if messages and messages[0]["role"] == "system":
             q = next((m["content"][len("Question: "):] for m in messages

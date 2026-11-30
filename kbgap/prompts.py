@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v3.2"   # v3.1: 3h hint text; v3.2: adds conditions 2a, 2b, 2r, 0s (others unchanged)
+PROMPT_VERSION = "v5"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -89,8 +89,28 @@ FORMAT = (
 )
 
 
+_BM25_SEARCH_DOC = TOOL_DOCS["search"]
+
+
+def configure(topk: int = 5, dense: bool = False):
+    """Make the search tool description match the retriever in use. The default (BM25, top 5)
+    is the wording of the earlier runs on the 2Wiki paragraphs; with the Search-R1 environment
+    (E5 over wiki-18) the description names neither BM25 nor a fixed 5."""
+    if not dense and topk == 5:
+        TOOL_DOCS["search"] = _BM25_SEARCH_DOC
+    else:
+        TOOL_DOCS["search"] = (f"search: search Wikipedia passages; returns the top {topk} passages with ids "
+                               'like P123 (long passages are cut). args: {"query": "<text>"}')
+
+
 def tools_for(condition: str) -> list[str]:
     c = CONDITIONS[condition]
+    if c.get("two_phase"):
+        return aug_tools(condition)
+    if c.get("kb") == "none":
+        return ["search", "read"] + (["note_add", "note_view"] if c.get("notes") else [])
+    if c.get("kb") == "empty":
+        return ["kb_lookup", "search", "read", "kb_add_verified"]
     names = ["kb_lookup"]
     if c["search"]:
         names += ["search", "read"]
@@ -114,6 +134,8 @@ def hint_text(inst) -> str:
 
 
 def system_prompt(condition: str, schema: list[str], inst=None) -> str:
+    if CONDITIONS[condition].get("kb") in ("none", "empty"):
+        return open_prompt(condition, schema)
     tool_lines = "\n".join("- " + TOOL_DOCS[t] for t in tools_for(condition))
     parts = [
         "You answer questions with a knowledge base (KB) of (subject, relation, object) triples.",
@@ -129,3 +151,142 @@ def system_prompt(condition: str, schema: list[str], inst=None) -> str:
 
 CLOSED_BOOK = ("Answer the question with a short phrase only (a name, a date or a place). "
                "If unsure, give your best guess.\n\nQuestion: {q}\nAnswer:")
+
+
+# ===================================================================== two-phase design (v4)
+# Stage 1 - augment: the agent may look up the KB, search and read passages and add triples, but it
+# cannot answer. Stage 2 - answer: a fresh conversation that has the KB only (kb_lookup), so the
+# answer can come only from what is in the KB after stage 1.
+#   kN  no augmentation (lower bound)         kO  the deleted fact is inserted (upper bound)
+#   kV  search + verified kb_add              kP  kV + state the hypothesis before each search
+#   kH  kP + the gap location is given        kG  kb_add from own knowledge, no search
+CONDITIONS.update({
+    "kN": dict(two_phase=True, augment=None,     search=False, add=None,        gap=False, hint=False, full_kb=False),
+    "kO": dict(two_phase=True, augment="oracle", search=False, add=None,        gap=False, hint=False, full_kb=False),
+    "kV": dict(two_phase=True, augment="agent",  search=True,  add="verified",  gap=False, hint=False, full_kb=False),
+    "kP": dict(two_phase=True, augment="agent",  search=True,  add="verified",  gap=True,  hint=False, full_kb=False),
+    "kH": dict(two_phase=True, augment="agent",  search=True,  add="verified",  gap=True,  hint=True,  full_kb=False),
+    "kG": dict(two_phase=True, augment="agent",  search=False, add="generated", gap=False, hint=False, full_kb=False),
+})
+TWO_PHASE = ["kN", "kO", "kV", "kP", "kH", "kG"]
+
+TOOL_DOCS_V4 = {
+    "kb_add_verified": ('kb_add: add a triple to the KB. It is accepted only if the cited passage states the fact. '
+                        'args: {"subject": "...", "relation": "...", "object": "...", "passage_id": "P123"}'),
+    "kb_add_generated": ('kb_add: add a triple to the KB from your own knowledge. '
+                         'args: {"subject": "...", "relation": "...", "object": "..."}'),
+    "finish": "finish: end this stage. args: {}",
+}
+
+AUG_INTRO = ("You maintain a knowledge base (KB) of (subject, relation, object) triples. Another assistant will "
+             "answer the question below using ONLY this KB: it will not see any passage or this conversation. "
+             "Your job is not to answer the question but to make sure the KB contains every fact needed to "
+             "answer it.")
+_NEW_REL = (" If no relation in the KB relation list fits a missing fact, add it under a new relation name: "
+            "short, in the same style as the list.")
+_FINISH = " When the KB contains everything needed to answer, or you cannot find what is missing, call finish."
+AUG_RULES = {
+    "search": ("Look up the KB first. Facts already in the KB do not need to be added again. If a fact needed "
+               "to answer is missing, find it in the passages (search them, or read a passage in full) and add "
+               "it with kb_add, citing the passage." + _NEW_REL + _FINISH),
+    "generated": ("Look up the KB first. Facts already in the KB do not need to be added again. If a fact "
+                  "needed to answer is missing, add it with kb_add from your own knowledge." + _NEW_REL + _FINISH),
+}
+AUG_GAP = " Before each search, state the fact you are looking for as <missing>subject | relation | ?</missing>."
+AUG_FORMAT = ("Each turn, think briefly, then end your message with exactly one action, including the closing tag:\n"
+              '<action>{"tool": "<tool name>", "args": {...}}</action>\n'
+              "Triples are written as subject | relation | object. Do not answer the question yourself.")
+
+ANSWER_INTRO = ("Answer the question using ONLY a knowledge base (KB) of (subject, relation, object) triples. "
+                "Look entities up with kb_lookup and follow the triples. If the KB does not contain what is "
+                'needed, answer "unknown".')
+ANSWER_FORMAT = ("Each turn, think briefly, then end your message with exactly one of these, including the "
+                 "closing tag:\n"
+                 '<action>{"tool": "kb_lookup", "args": {"entity": "<name>"}}</action>\n'
+                 "<answer>short answer</answer>\n"
+                 "Triples are written as subject | relation | object. "
+                 "The answer must be a short phrase (a name, a date or a place).")
+
+
+def aug_tools(condition: str) -> list[str]:
+    c = CONDITIONS[condition]
+    if c.get("augment") != "agent":
+        return ["kb_lookup"]
+    names = ["kb_lookup"]
+    if c["search"]:
+        names += ["search", "read"]
+    names.append("kb_add_verified" if c["add"] == "verified" else "kb_add_generated")
+    names.append("finish")
+    return names
+
+
+def augment_prompt(condition: str, schema: list[str], inst=None) -> str:
+    c = CONDITIONS[condition]
+    tool_lines = "\n".join("- " + TOOL_DOCS_V4.get(t, TOOL_DOCS.get(t, "")) for t in aug_tools(condition))
+    rules = AUG_RULES["search" if c["search"] else "generated"] + (AUG_GAP if c["gap"] else "")
+    parts = [AUG_INTRO, "KB relations: " + ", ".join(schema), "Tools:\n" + tool_lines, rules]
+    if c["hint"] and inst is not None:
+        parts.append(hint_text(inst))
+    parts.append(AUG_FORMAT)
+    return "\n\n".join(parts)
+
+
+def answer_prompt(schema: list[str]) -> str:
+    return "\n\n".join([ANSWER_INTRO, "KB relations: " + ", ".join(schema),
+                         "Tools:\n- " + TOOL_DOCS["kb_lookup"], ANSWER_FORMAT])
+
+
+# ===================================================================== no pre-existing KB (v5)
+# RQ1: does writing down what was found help, and does the form of the record matter?
+#   s0  search only                      s1  search + free-text notes (verified against the passage)
+#   s2  search + a KB the agent fills from nothing (verified triples)
+# RQ2 uses s0 as the baseline for conditions that start from an incomplete KB (2, 3, ...).
+CONDITIONS.update({
+    "s0": dict(kb="none",  search=True, add=None,       notes=False, gap=False, hint=False, full_kb=False),
+    "s1": dict(kb="none",  search=True, add=None,       notes=True,  gap=False, hint=False, full_kb=False),
+    "s2": dict(kb="empty", search=True, add="verified", notes=False, gap=False, hint=False, full_kb=False),
+})
+OPEN = ["s0", "s1", "s2"]
+
+TOOL_DOCS["note_add"] = ('note_add: write down one fact as a short sentence. It is accepted only if the cited '
+                         'passage states it. args: {"text": "...", "passage_id": "P123"}')
+TOOL_DOCS["note_view"] = "note_view: show the notes you have written. args: {}"
+
+_OPEN_SEARCH = ("Search for the facts you need; read a passage in full when its text is cut. If a search does "
+                "not give you what you need, try different words; answer \"unknown\" only after you have tried.")
+OPEN_INTRO = {
+    "s0": "You answer questions by searching a corpus of Wikipedia passages.",
+    "s1": ("You answer questions by searching a corpus of Wikipedia passages and writing down what you "
+           "find as notes."),
+    "s2": ("You answer questions by searching a corpus of Wikipedia passages and recording what you find in "
+           "a knowledge base (KB) of (subject, relation, object) triples. The KB is empty at the start."),
+}
+OPEN_RULES = {
+    "s0": _OPEN_SEARCH,
+    "s1": _OPEN_SEARCH + (" Write down each fact you will use with note_add before you answer, citing the "
+                          "passage that states it."),
+    "s2": _OPEN_SEARCH + (" Add each fact you will use to the KB with kb_add before you answer, citing the "
+                          "passage that states it. Use a relation name from the list when one fits."),
+}
+OPEN_FORMAT = (
+    "Each turn, think briefly, then end your message with exactly one of these, "
+    "including the closing tag:\n"
+    '<action>{"tool": "<tool name>", "args": {...}}</action>\n'
+    "<answer>short answer</answer>\n"
+    "The answer must be a short phrase (a name, a date or a place). "
+    'If you cannot find it, answer "unknown".'
+)
+
+
+def open_prompt(condition: str, schema: list[str]) -> str:
+    docs = dict(TOOL_DOCS, kb_add_verified=TOOL_DOCS_V4["kb_add_verified"])
+    tool_lines = "\n".join("- " + docs[t] for t in tools_for(condition))
+    parts = [OPEN_INTRO[condition]]
+    if condition == "s2":
+        parts.append("Relation names: " + ", ".join(schema))
+    parts += ["Tools:\n" + tool_lines, OPEN_RULES[condition]]
+    fmt = OPEN_FORMAT
+    if condition == "s2":
+        fmt = fmt.replace("The answer must", "Triples are written as subject | relation | object. The answer must")
+    parts.append(fmt)
+    return "\n\n".join(parts)

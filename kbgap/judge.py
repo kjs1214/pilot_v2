@@ -34,3 +34,27 @@ def parse_judge(out: str) -> bool:
 def entails(llm, text: str, s: str, r: str, o: str, meta=None) -> bool:
     meta = dict(meta or {}, condition="judge", triple=(s, r, o))
     return parse_judge(llm.chat(judge_messages(text, s, r, o), meta=meta))
+
+
+REL_SYSTEM = "You compare relation names in a knowledge base. Reply with one word: yes or no."
+
+
+def same_relation(llm, s: str, r_gold: str, r_said: str, o: str, meta=None) -> bool:
+    """Is r_said another name for r_gold (e.g. "directed by" for "director") in this fact?
+    Used only when a write has the right subject and value but a relation name the synonym table
+    does not know - typically in gap type C, where the relation is not in the KB schema."""
+    msgs = [{"role": "system", "content": REL_SYSTEM},
+            {"role": "user", "content": (
+                f"Fact: {s} | ? | {o}\nRelation A: \"{r_gold}\"\nRelation B: \"{r_said}\"\n"
+                "Do A and B name the same relation between these two entities? Reply yes or no.")}]
+    return parse_judge(llm.chat(msgs, meta=dict(meta or {}, condition="judge")))
+
+
+def supports(llm, passage: str, note: str, meta=None) -> bool:
+    """Does the passage state the fact written in a free-text note? Same judge and the same
+    strictness as for triples, so notes (s1) and KB writes (s2) are checked alike."""
+    msgs = [{"role": "system", "content": JUDGE_SYSTEM},
+            {"role": "user", "content": (
+                f"Passage:\n{passage}\n\nStatement: {note}\n\n"
+                "Does the passage state this? Reply yes or no.")}]
+    return parse_judge(llm.chat(msgs, meta=dict(meta or {}, condition="judge")))
