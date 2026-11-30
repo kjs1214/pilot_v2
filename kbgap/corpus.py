@@ -15,7 +15,12 @@ import numpy as np
 
 
 def parse_line(raw: bytes | str, idx: int) -> dict:
-    d = json.loads(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8", errors="replace")
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError:              # keep the line (ids must stay aligned with the index)
+        return {"id": idx, "title": "", "text": raw.strip()[:4000]}
     if "contents" in d:
         head, _, body = d["contents"].partition("\n")
         head = head.strip()
@@ -72,3 +77,38 @@ class JsonlCorpus:
     def __iter__(self):
         for i in range(len(self)):
             yield self[i]
+
+
+def index_size(path: str):
+    """Number of vectors of a FAISS flat index, read from its header (no 65 GB load)."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(16)
+    if len(head) == 16 and head[:2] == b"Ix":
+        return struct.unpack("<q", head[8:16])[0]
+    return None
+
+
+def check_alignment(corpus: "JsonlCorpus", index_path: str | None = None) -> str:
+    """Passage i must be row i of the index: same count, and ids that follow the line numbers."""
+    n = len(corpus)
+
+    def load(i):
+        try:
+            d = json.loads(corpus.raw(i).decode("utf-8", "replace"))
+            return d if isinstance(d, dict) else None
+        except json.JSONDecodeError:
+            return None
+    first, last = load(0), load(n - 1)
+    problems = []
+    if first is None or str(first.get("id", 0)) != "0":
+        problems.append("the first line is not passage 0" + (" (it does not parse as JSON)" if first is None
+                                                             else f" (id {first.get('id')!r})"))
+    if last is None or str(last.get("id", n - 1)) != str(n - 1):
+        problems.append(f"the last line is not passage {n - 1}" + (" (it does not parse as JSON)" if last is None
+                                                                   else f" (id {last.get('id')!r})"))
+    if index_path:
+        k = index_size(index_path)
+        if k is not None and k != n:
+            problems.append(f"index has {k:,} vectors, corpus has {n:,} lines")
+    return "; ".join(problems)

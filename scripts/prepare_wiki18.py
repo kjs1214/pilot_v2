@@ -24,7 +24,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from kbgap.corpus import JsonlCorpus, parse_line  # noqa: E402
+from kbgap.corpus import JsonlCorpus, check_alignment, parse_line  # noqa: E402
 from kbgap.kb import KnowledgeBase  # noqa: E402
 from kbgap.pipeline import read_jsonl, write_jsonl  # noqa: E402
 from kbgap.retriever import MentionIndex  # noqa: E402
@@ -121,8 +121,12 @@ def main():
         forms |= probe.forms(x, t0) | probe.forms(d, t1) | probe.forms(y, None)
     forms = sorted(forms)
     corpus = JsonlCorpus(a.corpus)
+    bad = check_alignment(corpus, a.index)
+    if bad:
+        raise SystemExit(f"[prep] corpus and index do not line up: {bad}. "
+                         f"Re-run scripts/get_wiki18.py (it repairs a tar-wrapped corpus).")
     print(f"[prep] {len(qs)} questions, {len(forms)} surface forms, {len(corpus):,} passages, "
-          f"{a.workers} workers", flush=True)
+          f"{a.workers} workers (ids line up with the index)", flush=True)
     postings = scan_corpus(corpus, forms, a.workers)
     print(f"[prep] forms found in the corpus: {len(postings)}/{len(forms)}", flush=True)
 
