@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from kbgap.judge import JUDGE_SYSTEM, REL_SYSTEM  # noqa: E402
+from kbgap.text import norm  # noqa: E402
+from kbgap.judge import ANSWER_SYSTEM, JUDGE_SYSTEM, REL_SYSTEM  # noqa: E402
 from kbgap.oracle import OracleLLM  # noqa: E402
 from kbgap.pipeline import read_jsonl  # noqa: E402
 from kbgap.variants import Instance  # noqa: E402
@@ -44,6 +45,11 @@ def main():
     def reply(messages):
         if messages and messages[0]["content"] in (JUDGE_SYSTEM, REL_SYSTEM):
             return "yes"
+        if messages and messages[0]["content"] == ANSWER_SYSTEM:      # same answer if one contains the other
+            body = messages[-1]["content"]
+            gold = norm(body.split("Reference answer:")[1].split("\n")[0])
+            pred = norm(body.split("Submitted answer:")[1].split("\n")[0])
+            return "yes" if gold and pred and (gold in pred or pred in gold) else "no"
         if messages and messages[0]["role"] == "system":
             q = next((m["content"][len("Question: "):] for m in messages
                       if m["role"] == "user" and m["content"].startswith("Question: ")), None)

@@ -97,7 +97,7 @@ def main():
         share = k / (2 * len(sel))
         check("K probe separates known from unknown facts (the oracle knows about half)", 0.2 <= share <= 0.8,
               f"K+ share {share:.2f}")
-    for c in ("s0", "s1", "s2"):
+    for c in ("s0", "s0v", "s1", "s2"):
         xs = by.get(c, [])
         if not xs:
             continue

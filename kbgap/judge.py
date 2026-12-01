@@ -58,3 +58,21 @@ def supports(llm, passage: str, note: str, meta=None) -> bool:
                 f"Passage:\n{passage}\n\nStatement: {note}\n\n"
                 "Does the passage state this? Reply yes or no.")}]
     return parse_judge(llm.chat(msgs, meta=dict(meta or {}, condition="judge")))
+
+
+ANSWER_SYSTEM = "You grade short answers to factual questions. Reply with one word: yes or no."
+
+
+def answer_messages(question: str, gold: str, pred: str) -> list[dict]:
+    return [{"role": "system", "content": ANSWER_SYSTEM},
+            {"role": "user", "content": (
+                f"Question: {question}\nReference answer: {gold}\nSubmitted answer: {pred}\n\n"
+                "Does the submitted answer give the same answer as the reference? Count it as the same when it "
+                "names the same person, place, organisation, work or date in another form (a fuller or shorter "
+                "name, another spelling, a full date for a year, a country for its adjective). Count it as "
+                "different when it names something else, adds a second candidate, or is not an answer. "
+                "Reply yes or no.")}]
+
+
+def same_answer(llm, question: str, gold: str, pred: str) -> bool:
+    return parse_judge(llm.chat(answer_messages(question, gold, pred), meta={"condition": "judge"}))

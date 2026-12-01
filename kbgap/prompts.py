@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever
+PROMPT_VERSION = "v5.1"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -246,7 +246,10 @@ CONDITIONS.update({
     "s1": dict(kb="none",  search=True, add=None,       notes=True,  gap=False, hint=False, full_kb=False),
     "s2": dict(kb="empty", search=True, add="verified", notes=False, gap=False, hint=False, full_kb=False),
 })
-OPEN = ["s0", "s1", "s2"]
+# s0v: the s1/s2 instruction without the record - "find each fact you will use in a passage before you
+# answer" - so that s1/s2 - s0v is the effect of writing things down, not of being told to check each fact
+CONDITIONS["s0v"] = dict(kb="none", search=True, add=None, notes=False, gap=False, hint=False, full_kb=False)
+OPEN = ["s0", "s0v", "s1", "s2"]
 
 TOOL_DOCS["note_add"] = ('note_add: write down one fact as a short sentence. It is accepted only if the cited '
                          'passage states it. args: {"text": "...", "passage_id": "P123"}')
@@ -256,6 +259,7 @@ _OPEN_SEARCH = ("Search for the facts you need; read a passage in full when its 
                 "not give you what you need, try different words; answer \"unknown\" only after you have tried.")
 OPEN_INTRO = {
     "s0": "You answer questions by searching a corpus of Wikipedia passages.",
+    "s0v": "You answer questions by searching a corpus of Wikipedia passages.",
     "s1": ("You answer questions by searching a corpus of Wikipedia passages and writing down what you "
            "find as notes."),
     "s2": ("You answer questions by searching a corpus of Wikipedia passages and recording what you find in "
@@ -263,6 +267,8 @@ OPEN_INTRO = {
 }
 OPEN_RULES = {
     "s0": _OPEN_SEARCH,
+    "s0v": _OPEN_SEARCH + (" Before you answer, find each fact you will use in a passage, and check that the "
+                           "passage states it."),
     "s1": _OPEN_SEARCH + (" Write down each fact you will use with note_add before you answer, citing the "
                           "passage that states it."),
     "s2": _OPEN_SEARCH + (" Add each fact you will use to the KB with kb_add before you answer, citing the "

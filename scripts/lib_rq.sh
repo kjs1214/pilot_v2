@@ -56,7 +56,7 @@ run () {     # model, phase, extra env assignments...
   local model=$1 phase=$2; shift 2
   env MODEL="$model" SERVED_NAME="$model" TAG="$(tag_of "$model")" DATA_DIR="$W18_DATA" NO_LOG_FILE=1 "$@" \
       bash scripts/run_all.sh "$phase" 2>&1 | tee -a "$LOG_DIR/night_rq_full.log" \
-    | grep --line-buffered -E "^\[(llm|select|episodes|run_all|dev|setup|error|retriever)\]|finished |FAILED|Traceback|Error|PASSED|unknown conditions"
+    | grep --line-buffered -E "^\[(llm|select|episodes|run_all|dev|setup|error|retriever|rescore)\]|finished |FAILED|Traceback|Error|PASSED|unknown conditions"
   return "${PIPESTATUS[0]}"
 }
 

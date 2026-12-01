@@ -95,14 +95,14 @@ report () {   # the summary is printed too, so it is readable from the job log
   summaries "$RUN/pilot" "$RUN/repeat"
 }
 
-case "$PHASE" in dev|mini|pilot|repeat) ensure_ready;; esac
+case "$PHASE" in dev|mini|pilot|repeat|rescore) ensure_ready;; esac
 
 case "$PHASE" in
   oracle)
     rm -rf "$RUNS_DIR/_oracle"
     "$PY" scripts/run_pilot.py --data-dir "$DATA_DIR" --out "$RUNS_DIR/_oracle" --oracle \
       --n "${N_ORACLE:-30}" --rmodes R+,R- --workers 4 --batch 32 --save-messages \
-      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s1,s2 > "$LOG_DIR/oracle_run.log" 2>&1 \
+      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s0v,s1,s2 > "$LOG_DIR/oracle_run.log" 2>&1 \
       || { tail -n 30 "$LOG_DIR/oracle_run.log"; exit 1; }
     "$PY" scripts/analyze.py "$RUNS_DIR/_oracle" > /dev/null
     "$PY" scripts/selfcheck.py "$RUNS_DIR/_oracle" --data-dir "$DATA_DIR"
@@ -141,6 +141,13 @@ case "$PHASE" in
     cp "$RUN/pilot/selection.jsonl" "$RUN/repeat/selection.jsonl"      # same questions, same K labels
     episodes "$RUN/repeat" "$N_REP" "$SEED" "${REPEAT_CONDITIONS:-2}"
     report
+    ;;
+  rescore)   # RESCORE_DIRS="runs/a/pilot runs/b/pilot ...": semantic scores from this model as the one judge
+    start_llm
+    think=(); if [ "$NO_THINKING" = "1" ]; then think=(--no-thinking); fi
+    # shellcheck disable=SC2086
+    "$PY" scripts/rescore.py ${RESCORE_DIRS:?set RESCORE_DIRS} --model "$SERVED_NAME" \
+        --base-url "http://localhost:$PORT/v1" --workers "$WORKERS" ${think[@]+"${think[@]}"}
     ;;
   report)
     report

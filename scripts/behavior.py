@@ -46,6 +46,24 @@ def strict(e):
     return float(e["em"] > 0 or e.get("alias", 0) > 0)
 
 
+SEM: dict = {}          # (key, condition) -> bool, from scripts/rescore.py (semantic.jsonl), if it was run
+
+
+def semantic(e):
+    v = SEM.get((e["key"], e["condition"]))
+    return None if v is None else float(v)
+
+
+def has_sem(xs) -> bool:
+    return bool(SEM) and bool(xs) and all(semantic(e) is not None for e in xs)
+
+
+def acc_cell(xs) -> str:
+    """lenient / strict, plus the judge's semantic score when every episode has one."""
+    cell = f"{pct(mean(map(lenient, xs)))} / {pct(mean(map(strict, xs)))}"
+    return cell + (f" / {pct(mean(map(semantic, xs)))}" if has_sem(xs) else "")
+
+
 def pct(x):
     return f"{100 * x:.1f}" if x is not None else "–"
 
@@ -134,7 +152,13 @@ def main():
         e["_m"] = measure(e)
     model = Counter(e.get("model", "?") for e in eps).most_common(1)[0][0]
     retr = Counter(f"{e.get('retriever', '?')}, top {e.get('topk', '?')}" for e in eps).most_common(1)[0][0]
-    L = [f"# RQ summary — {os.path.basename(os.path.normpath(a.run_dir))} ({model}; {retr})\n"]
+    sem_path = os.path.join(a.run_dir, "semantic.jsonl")
+    SEM.clear()
+    if os.path.exists(sem_path):
+        SEM.update({(r["key"], r["condition"]): bool(r["sem"]) for r in read_jsonl(sem_path)})
+    L = [f"# RQ summary — {os.path.basename(os.path.normpath(a.run_dir))} ({model}; {retr})\n",
+         "Accuracy cells: lenient / strict" + (" / semantic (one judge model for all runs)." if SEM else
+                                               " (no semantic scores yet: scripts/rescore.py).") + "\n"]
 
     # ================================================================== RQ1
     open_eps = defaultdict(dict)                    # condition -> qid -> episode (R+, one per question)
@@ -143,11 +167,12 @@ def main():
             open_eps[e["condition"]][e["qid"]] = e
     if open_eps:
         L.append("## RQ1. Does writing down what was found help?\n")
-        L.append("No KB at the start. Same questions in every row; accuracy is lenient / strict.\n")
+        L.append("No KB at the start. Same questions in every row.\n")
         L.append("| condition | n | accuracy | unknown | tool calls | searches | writes accepted / ep | "
                  "writes refused (%) | both chain facts recorded | budget |")
         L.append("|---|---|---|---|---|---|---|---|---|---|")
-        names = {"s0": "s0 search only", "s1": "s1 + notes", "s2": "s2 + KB from nothing"}
+        names = {"s0": "s0 search only", "s0v": "s0v + check each fact (no record)", "s1": "s1 + notes",
+                 "s2": "s2 + KB from nothing"}
         for c in OPEN:
             xs = list(open_eps.get(c, {}).values())
             if not xs:
@@ -163,23 +188,31 @@ def main():
             else:
                 tried = ok = 0
                 both = None
-            L.append(f"| {names[c]} | {len(xs)} | {pct(mean(map(lenient, xs)))} / {pct(mean(map(strict, xs)))} | "
+            L.append(f"| {names[c]} | {len(xs)} | {acc_cell(xs)} | "
                      f"{pct(mean(e['unknown'] for e in xs))} | {mean(e['n_tool_calls'] for e in xs):.2f} | "
                      f"{mean(e['_m']['searches'] for e in xs):.2f} | "
                      f"{(ok / len(xs)):.2f} | {pct((tried - ok) / tried) if tried else 'n/a'} | "
                      f"{pct(both) if both is not None else 'n/a'} | {pct(mean(e['finish'] == 'budget' for e in xs))} |")
-        L.append("\n| contrast (paired) | n | Δ accuracy lenient (pp, 95% CI) | Δ accuracy strict (pp, 95% CI) |")
-        L.append("|---|---|---|---|")
-        for c1, c2, label in (("s0", "s1", "notes vs search only"), ("s0", "s2", "KB vs search only"),
+        L.append("\n| contrast (paired) | n | Δ accuracy lenient (pp, 95% CI) | Δ accuracy strict (pp, 95% CI) | "
+                 "Δ accuracy semantic (pp, 95% CI) |")
+        L.append("|---|---|---|---|---|")
+        for c1, c2, label in (("s0", "s0v", "told to check each fact vs search only"),
+                              ("s0", "s1", "notes vs search only"), ("s0", "s2", "KB vs search only"),
+                              ("s0v", "s1", "notes vs told to check (the record itself)"),
+                              ("s0v", "s2", "KB vs told to check (the record itself)"),
                               ("s1", "s2", "KB vs notes (form of the record)")):
             qs = sorted(set(open_eps.get(c1, {})) & set(open_eps.get(c2, {})))
             if not qs:
                 continue
             cells = []
-            for f in (lenient, strict):
+            both = [open_eps[c1][q] for q in qs] + [open_eps[c2][q] for q in qs]
+            for f in (lenient, strict, semantic):
+                if f is semantic and not has_sem(both):
+                    cells.append("–")
+                    continue
                 m, lo, hi = boot([f(open_eps[c2][q]) - f(open_eps[c1][q]) for q in qs])
                 cells.append(f"{100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]")
-            L.append(f"| {c2} − {c1}: {label} | {len(qs)} | {cells[0]} | {cells[1]} |")
+            L.append(f"| {c2} − {c1}: {label} | {len(qs)} | {cells[0]} | {cells[1]} | {cells[2]} |")
         s2 = list(open_eps.get("s2", {}).values())
         if s2:
             full = [e for e in s2 if e["wrote_hop1"] and e["wrote_hop2"]]
@@ -206,21 +239,23 @@ def main():
                  "back to KB after the bridge |")
         L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         s0_plus = {e["qid"]: e for e in eps if e["condition"] == "s0" and e["rmode"] == "R+"}
+        plus_open = {c: {e["qid"]: e for e in eps if e["condition"] == c and e["rmode"] == "R+"}
+                     for c in ("s0", "s0v")}
         for rm in rmodes:
             for v in "ABC":
-                for c in [c for c in conds if c == "s0" or c not in OPEN]:
+                for c in [c for c in conds if c in ("s0", "s0v") or c not in OPEN]:
                     xs = by[(rm, v, c)]
-                    if not xs and c == "s0" and rm == "R+":
+                    if not xs and c in ("s0", "s0v") and rm == "R+":
                         qids = {e["qid"] for cc in kb_conds for e in by[(rm, v, cc)]}
-                        xs = [s0_plus[q] for q in qids if q in s0_plus]
-                    if not xs and c == "s0" and rm == "R-" and v == "C":
+                        xs = [plus_open[c][q] for q in qids if q in plus_open[c]]
+                    if not xs and c in ("s0", "s0v") and rm == "R-" and v == "C":
                         xs = by[(rm, "A", c)]          # C blocks the same passages as A
                     if not xs:
                         continue
                     seen = [e for e in xs if e["_m"]["answer_seen"]]
                     back = [e["_m"]["back_to_kb"] for e in xs if e["_m"]["back_to_kb"] is not None]
                     L.append(
-                        f"| {rm} | {v} | {c} | {len(xs)} | {pct(mean(map(lenient, xs)))} / {pct(mean(map(strict, xs)))} | "
+                        f"| {rm} | {v} | {c} | {len(xs)} | {acc_cell(xs)} | "
                         f"{pct(mean(e['unknown'] for e in xs))} | "
                         f"{pct(mean((not lenient(e)) and not e['unknown'] for e in xs))} | "
                         f"{pct(mean(e['finish'] == 'budget' for e in xs))} | "
@@ -231,8 +266,8 @@ def main():
                         f"{pct(mean(back)) if back and v in 'AC' else 'n/a'} |")
 
         L.append("\n### KB conditions against no KB (paired by question; pp or calls, 95% CI)\n")
-        L.append("| R | gap | contrast | n | Δ accuracy | Δ unknown | Δ wrong answer | Δ searches |")
-        L.append("|---|---|---|---|---|---|---|---|")
+        L.append("| R | gap | contrast | n | Δ accuracy | Δ unknown | Δ wrong answer | Δ searches | Δ accuracy (semantic) |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
         for rm in rmodes:
             for v in "ABC":
                 base = ({e["qid"]: e for e in by[(rm, "A" if v == "C" else v, "s0")]} if rm == "R-" else s0_plus)
@@ -248,6 +283,12 @@ def main():
                         m, lo, hi = boot([f(cur[q]) - f(base[q]) for q in qs])
                         cells.append(f"{scale * m:+.1f} [{scale * lo:+.1f}, {scale * hi:+.1f}]" if scale == 100
                                      else f"{m:+.2f} [{lo:+.2f}, {hi:+.2f}]")
+                    pair = [cur[q] for q in qs] + [base[q] for q in qs]
+                    if has_sem(pair):
+                        m, lo, hi = boot([semantic(cur[q]) - semantic(base[q]) for q in qs])
+                        cells.append(f"{100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]")
+                    else:
+                        cells.append("–")
                     L.append(f"| {rm} | {v} | {c} − s0 | {len(qs)} | " + " | ".join(cells) + " |")
 
     # ================================================================== noise floor
