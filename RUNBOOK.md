@@ -248,3 +248,15 @@ KB와 질문은 그대로(2Wiki 사슬)이고, 지운 사실을 다시 찾을 �
 - 로그에서 먼저 볼 줄: `[retriever] ... ms per query with 32 at once`(1초를 넘으면 느린 것),
   `[retriever] a candidate source passage is in the top 3 for N/64`.
 - 예전 환경(2Wiki 문단 + BM25, 문단 5개)은 `DATA_DIR=data`로 그대로 돌아가고 프롬프트도 그대로다.
+
+
+### 덧붙여 돌리기: `scripts/add_2r.sh`
+
+`night_rq.sh`가 끝난 결과에 조건 `2r`("문단에서 빠진 사실을 얻으면 KB로 돌아가 그 엔티티를 조회하고 KB에서 이어 가라")만
+추가한다. 같은 문항이고 새 에피소드만 돈다: 주 모델 R+와 R-, 다른 모델 R+. 다른 조건을 덧붙이려면 `ADD_CONDS=2r,2b`처럼.
+
+### CPU에서 보는 점검: `scripts/rq_checks.py`
+
+`summary_rq_checks.md`: RQ1의 이득이 "검색을 더 해서"인지(검색 횟수별 정답률, 검색 횟수가 같은 문항끼리의 비교,
+답을 찾았나 대 찾은 걸 썼나), RQ2에서 첫 고리 빈칸 뒤 두 번째 사실을 어디서 얻었나(KB 조회 / 문단에서 다시 써넣음 / 둘 다 아님).
+Job이 같은 결과 파일에 쓰는 동안에는 돌리지 않는다(마지막 줄이 덜 써져 있을 수 있음).
