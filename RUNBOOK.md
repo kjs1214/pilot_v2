@@ -280,3 +280,24 @@ Job이 같은 결과 파일에 쓰는 동안에는 돌리지 않는다(마지막
 (`REPEAT_CONDS`)을 재고, 주 모델을 판정 모델로 써서 네 모델의 답을 전부 의미 기준으로 채점한 뒤
 (`scripts/rescore.py` → `semantic.jsonl`), 모델 넷을 한 장에 모은 `runs/final_summary.md`를 만든다
 (`scripts/final_report.py`). `add_more.sh`를 이미 돌렸다면 그 부분은 건너뛴다.
+
+
+### Search-R1 채점으로 다시 보기: `scripts/score_searchr1.py`
+
+저장된 에피소드를 Search-R1의 채점 코드(`kbgap/searchr1_em.py`, 원본 `qa_em.py`의 함수 그대로)로 다시 채점한다.
+모델 호출이 없어서 CPU 워크스페이스에서 1~2분이면 끝난다. 정답 목록은 FlashRAG `2wikimultihopqa/dev.jsonl`의
+`golden_answers`(2Wiki 정답 + 별칭)이고, 없으면 `data/flashrag/`에 한 번 받는다(55MB).
+
+```bash
+cd /root/kbgap && git pull -q --ff-only
+/root/venv-cpu/bin/python scripts/score_searchr1.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18 --out runs/searchr1_em.md
+```
+
+| 절 | 볼 것 |
+|---|---|
+| 0 | `matched to FlashRAG`가 `questions`와 같고 `our 2Wiki answer not in the list`가 0이어야 한다 |
+| 1 · 2 | 정답률 칸은 Search-R1 EM, 차이 칸은 `Search-R1 EM / 의미 점수` |
+| 3 | EM ÷ 의미 정답률. A·C(답 쪽 사실이 KB에 있음)가 B·`s0`보다 높으면, KB에서 읽은 답이 표기까지 정답과 같아서 생기는 이득이 EM에 남아 있다는 뜻 |
+| 4 | 두 점수에서 부호나 유의성이 달라지는 비교만 |
+
+R-는 다시 채점하지 않는다(unknown 비율은 정답 라벨을 쓰지 않는다). 에피소드별 결과는 `runs/<모델>-w18/pilot/searchr1_em.jsonl`.

@@ -53,6 +53,7 @@ KB에서 사실 하나(또는 관계 하나)를 지우고, 그 사실을 문단�
 | 지표 | 뜻 |
 |---|---|
 | 정답률 | 관대(정답이 답에 포함) / 엄격(정확 일치) / 의미(판정 모델 하나가 "같은 답인가"를 판정). 차이 계산은 의미 점수 기준 |
+| Search-R1 EM | Search-R1의 채점 코드 그대로(소문자, 구두점·관사 제거 뒤 정확 일치)를 FlashRAG 정답 목록(2Wiki 정답 + 별칭)에 적용. 다른 논문과 같은 기준으로 볼 때 쓴다 |
 | unknown · 틀린 답 | "unknown"이라고 답함 · 답했지만 틀림. R-에서는 unknown이 맞고 틀린 답은 지어낸 것 |
 | 한도 종료 | 도구 한도까지 가서 끝남 (맴돌기) |
 | 검색 수 · 반복 | 검색 호출 수 · 똑같은 검색/정독을 다시 한 횟수 |
@@ -78,6 +79,13 @@ bash scripts/final.sh        # 최종: s0v, 0s, 다른 모델의 R-, 전 조건 
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.
+
+Search-R1 채점으로 다시 보기(저장된 에피소드만 읽는다. GPU 불필요, 1~2분):
+
+```bash
+python scripts/score_searchr1.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18 --out runs/searchr1_em.md
+```
+
 VESSL Job 명령(A100 80GB 한 장):
 
 ```bash
@@ -89,6 +97,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | 파일 | 내용 |
 |---|---|
 | `runs/final_summary.md` | **모델 넷을 한 장에.** 0 실행 정보와 잡음 바닥 · 1 RQ1(정답률, 이유) · 2 RQ2 R+(빈칸별 차이, KB 사용) · 3 RQ2 R- |
+| `runs/searchr1_em.md` | Search-R1 EM으로 다시 본 RQ1·RQ2(R+). 차이 칸은 `Search-R1 EM / 의미 점수`, 4절은 두 점수에서 다르게 읽히는 비교만 |
 | `runs/<모델>-w18/pilot/summary_rq.md` | 모델별 RQ1·RQ2 전체 표 |
 | `runs/<모델>-w18/pilot/summary_rq_checks.md` | 검색 횟수별 정답률, 찾기 대 쓰기, 다리 뒤 경로, 빈칸 유무에 따른 KB 사용 |
 | `runs/<모델>-w18/pilot/episodes.jsonl` | 에피소드마다 대화 기록 전체 (`scripts/show.py`로 본다) |
@@ -102,6 +111,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 - 데이터는 2WikiMultiHopQA 하나이고 질문이 템플릿이다. KB는 그 근거 triple이라 희박하고, 빈칸 A·C에서는 출발 엔티티가 비어 보인다.
 - R-는 "주어와 값이 함께 나오는 문단"만 막는다. 다른 이름으로 적힌 문단은 남을 수 있다.
 - 판정(쓰기 검증, 의미 채점)은 LLM이 한다. 의미 채점은 Qwen3-32B 하나가 모든 모델을 채점한다.
+- KB의 엔티티 이름이 2Wiki 정답 문자열과 같다. 그래서 정확 일치 계열 점수(엄격, Search-R1 EM)는 KB에서 읽은 답에 유리하고, 문단에서 읽은 답은 맞아도 표기가 달라 틀린 것으로 셀 수 있다(`runs/searchr1_em.md` 3절).
 - 검색 환경은 Search-R1 표준이지만 에이전트 루프(도구, 한도 15번)는 이 저장소의 것이다.
 
 ## 8. 구조
