@@ -80,10 +80,10 @@ bash scripts/final.sh        # 최종: s0v, 0s, 다른 모델의 R-, 전 조건 
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.
 
-Search-R1 채점으로 다시 보기(저장된 에피소드만 읽는다. GPU 불필요, 1~2분):
+Search-R1 채점으로 다시 보기(저장된 에피소드만 읽는다. GPU 불필요, 몇 분). Job으로 돌려도 되고 워크스페이스에서 돌려도 된다:
 
 ```bash
-python scripts/score_searchr1.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18 --out runs/searchr1_em.md
+bash scripts/searchr1_em.sh  # → runs/searchr1_em.md, 보고서는 로그에도 찍힌다
 ```
 
 VESSL Job 명령(A100 80GB 한 장):

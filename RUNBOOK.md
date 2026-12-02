@@ -288,6 +288,14 @@ Job이 같은 결과 파일에 쓰는 동안에는 돌리지 않는다(마지막
 모델 호출이 없어서 CPU 워크스페이스에서 1~2분이면 끝난다. 정답 목록은 FlashRAG `2wikimultihopqa/dev.jsonl`의
 `golden_answers`(2Wiki 정답 + 별칭)이고, 없으면 `data/flashrag/`에 한 번 받는다(55MB).
 
+VESSL Job(GPU 불필요: CPU 프리셋이 있으면 그것, 없으면 가장 작은 것. `kjs-storage` → `/root`, 같은 이미지, 시간 제한 30분):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/searchr1_em.sh'
+```
+
+보고서 전체가 Job 로그 끝에 찍히고, `runs/searchr1_em.md`로도 남는다. 워크스페이스에서 돌릴 때:
+
 ```bash
 cd /root/kbgap && git pull -q --ff-only
 /root/venv-cpu/bin/python scripts/score_searchr1.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18 --out runs/searchr1_em.md
