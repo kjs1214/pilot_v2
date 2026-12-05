@@ -309,3 +309,36 @@ cd /root/kbgap && git pull -q --ff-only
 | 4 | 두 점수에서 부호나 유의성이 달라지는 비교만 |
 
 R-는 다시 채점하지 않는다(unknown 비율은 정답 라벨을 쓰지 않는다). 에피소드별 결과는 `runs/<모델>-w18/pilot/searchr1_em.jsonl`.
+
+
+### 원인 가르기: `scripts/cause.sh` (프롬프트 v5.3)
+
+다리를 문단에서 얻은 뒤 KB를 다시 쓰지 않는 이유를 가른다. 끝난 Search-R1 환경 실행에 조건 `0f` `0h` `2f` `2k` `2a`를
+덧붙인다(같은 300문항, R+, 빈칸 A·C. `0f`·`0h`는 빈칸이 없어서 문항당 한 번). 조건의 뜻은 README 3절.
+기본은 Qwen3-32B 하나다. 다른 모델도 돌리려면 `OTHER_MODELS="..."`를 앞에 붙인다. 끝난 에피소드는 건너뛴다.
+같은 모델의 `episodes.jsonl`에 이어 쓰므로 **Job 두 개를 동시에 돌리지 않는다.**
+
+VESSL Job(A100 80GB 한 장, `kjs-storage` → `/root`, 같은 이미지. 시간 제한: 한 모델 6시간, 세 모델 12시간):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; OTHER_MODELS="Qwen/Qwen2.5-32B-Instruct microsoft/phi-4" bash scripts/cause.sh'
+```
+
+순서: 검색 서버 → 모델별 새 조건 에피소드 → 새 에피소드 의미 채점(판정 모델은 지금까지와 같은 Qwen3-32B)
+→ Search-R1 EM → `scripts/cause_report.py`. 보고서는 로그 끝에 찍히고 `runs/<모델>-w18/pilot/summary_cause.md`로 남는다.
+보고서만 다시 볼 때(워크스페이스, CPU):
+
+```bash
+cd /root/kbgap && /root/venv-cpu/bin/python scripts/cause_report.py runs/qwen3-32b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18
+```
+
+보고서 1절은 다리가 문단에 나온 뒤의 행동을 셋으로 나눈다. **바로 답함**은 일찍 멈추는 것이고 **검색으로 이어감**은
+KB 대신 문단을 고르는 것이라 서로 다른 현상이다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| `0h`와 `2f` | 첫 두 수가 같고 KB 조회 결과만 다르다. `0h`에서만 KB로 가면 빈칸을 겪은 것(또는 다리를 KB에서도 알게 된 것)이 원인, 둘 다 안 가면 검색 결과를 받은 것만으로 KB를 안 쓴다 |
+| `0f` | KB 칸을 "주어를 다시 조회한 뒤" 칸과 같이 본다. 주어부터 다시 조회했다면 "KB 먼저" 지시를 따른 것이라 빈칸과는 무관하다 |
+| `2k` | `2r` 수준으로 KB 사용이 오르면 "다음 사실도 KB에 없겠지"라는 믿음이 원인 |
+| `2f` · `2a` | `2`와 비슷해야 한다(미리 넣기와 문구가 행동을 바꾸지 않았다는 확인) |
+| 3절 같은 문항끼리의 차이 | 세 행동 각각의 차이. 어느 조건이 "멈춤"을 줄이고 어느 조건이 "검색으로 이어감"을 줄이는지 본다 |

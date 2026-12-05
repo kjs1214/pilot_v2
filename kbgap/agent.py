@@ -293,6 +293,7 @@ class Episode:
         self.reads: set[int] = set()
         self.repeats = 0                 # identical search or read issued again
         self.judge_calls = 0             # entailment checks for verified writes (not agent tool calls)
+        self.n_prefill = 0               # tool calls written into the transcript before the first turn
         self.naive_rank = naive_rank(search, inst, self.blocked)
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
         other = inst.t2[2] if inst.fact_hop == 1 else inst.t1[2]      # value of the other chain fact
@@ -317,16 +318,7 @@ class Episode:
             hits = self.search_engine.search(query, k=self.topk, exclude=self.blocked)
             if not hits:
                 return "No passages found."
-            blocks = []
-            for h in hits:
-                text = doc_string(h)
-                shown = text[:PASSAGE_CHARS]
-                if len(text) > PASSAGE_CHARS:
-                    shown += f" ... [cut; read P{h['id']} for the rest]"
-                self.shown.add(h["id"])
-                self._note_source(h["id"], shown)
-                blocks.append(f"[P{h['id']}] {shown}")
-            return "\n\n".join(blocks)
+            return self._show_hits(hits)
         if name == "read" and "read" in self.tools:
             m = PID_RE.search(first_arg(args, "passage_id", "passage", "id", "_"))
             pid = int(m.group(1)) if m else None
@@ -350,6 +342,67 @@ class Episode:
         if pid in self.aux_source and not self.saw_aux:
             t = norm(shown_text)
             self.saw_aux = any(f in t for f in self.aux_forms)
+
+    def _show_hits(self, hits) -> str:
+        blocks = []
+        for h in hits:
+            text = doc_string(h)
+            shown = text[:PASSAGE_CHARS]
+            if len(text) > PASSAGE_CHARS:
+                shown += f" ... [cut; read P{h['id']} for the rest]"
+            self.shown.add(h["id"])
+            self._note_source(h["id"], shown)
+            blocks.append(f"[P{h['id']}] {shown}")
+        return "\n\n".join(blocks)
+
+    # -- prefilled first moves (conditions 0f, 0h, 2f)
+    def _prefill_search(self, query: str) -> str:
+        """The real top-k for the query; if none of them is a passage judged to state the first-hop
+        fact, the first such passage takes the last slot, so the bridge comes from a passage."""
+        self.queries.add(norm(query))
+        hits = list(self.search_engine.search(query, k=self.topk, exclude=self.blocked))
+        src = [pid for pid in self.inst.source_docs if pid not in self.blocked]
+        if src and not any(h["id"] in self.source for h in hits):
+            doc = dict(self.search_engine.docs[src[0]])
+            doc["id"] = src[0]
+            hits = hits[:max(self.topk - 1, 0)] + [doc]
+        return self._show_hits(hits) if hits else "No passages found."
+
+    def _prefill(self, messages: list) -> int:
+        """Write the condition's first tool calls and their observations into the transcript, as if
+        the agent had made them: a KB lookup of the first-hop subject (0h, 2f) and a search for the
+        first-hop fact (0f, 0h, 2f). If the bridge is cut off in the search results, the passage that
+        states it is read in full. Returns the number of tool calls (they count against the budget)."""
+        inst = self.inst
+        subject = strip_paren(inst.gap_title or inst.gap_subject)
+        out = 0
+        for step in CONDITIONS[self.cond].get("prefill") or ():
+            if step == "lookup":
+                args = {"entity": inst.gap_subject}
+                self._write_prefilled(messages, f"I will look up {subject} in the KB.", "kb_lookup", args,
+                                      self.run_tool("kb_lookup", args))
+                out += 1
+            elif step == "search":
+                args = {"query": f"{subject} {inst.gap_relation}"}
+                obs = self._prefill_search(args["query"])
+                self._write_prefilled(messages, f"I will search the passages for the {inst.gap_relation} of "
+                                      f"{subject}.", "search", args, obs)
+                out += 1
+                shown_src = [pid for pid in inst.source_docs if pid in self.shown]
+                if shown_src and not any(f in norm(obs) for f in self.fill_forms):
+                    # the bridge is in a shown passage but past the cut: read that passage in full
+                    args = {"passage_id": f"P{shown_src[0]}"}
+                    self._write_prefilled(messages, "I will read this passage in full.", "read", args,
+                                          self.run_tool("read", args))
+                    out += 1
+        self.n_prefill = out
+        return out
+
+    def _write_prefilled(self, messages, thought, name, args, obs):
+        action = json.dumps({"tool": name, "args": args}, ensure_ascii=False)
+        messages.append({"role": "assistant", "content": f"{thought}\n<action>{action}</action>"})
+        messages.append({"role": "user", "content": "Observation:\n" + obs})
+        self.calls[name] += 1
 
     def note_add(self, args: dict) -> str:
         text = first_arg(args, "text", "note", "fact", "_").strip()
@@ -426,7 +479,7 @@ class Episode:
         gap_events: list[tuple] = []      # (statements in this turn, tool called in this turn)
         fmt_errors, consecutive_fmt, lenient = 0, 0, 0
         prediction, finish = "unknown", "budget"
-        n_tool = 0
+        n_tool = self._prefill(messages)          # 0 unless the condition fixes the first moves (0f, 0h, 2f)
         while True:
             try:
                 out = self.llm.chat(messages, meta=self.meta)
@@ -545,7 +598,7 @@ class Episode:
             "contains": contains_match(pred, inst.answer), "unknown": is_unknown(pred),
             # same entity under its other name (page title vs KB label) also counts as correct
             "alias": float(bool(pred) and inst.answer in self.kb.resolve(pred)),
-            "finish": finish, "n_tool_calls": n_tool, "calls": dict(self.calls),
+            "finish": finish, "n_tool_calls": n_tool, "calls": dict(self.calls), "prefill_calls": self.n_prefill,
             "format_errors": fmt_errors,
             "gap": [inst.gap_subject, inst.gap_relation], "gold_fill": inst.gold_fill,
             "fact_hop": inst.fact_hop, "subj_freq": inst.subj_freq, "fill_freq": inst.fill_freq,

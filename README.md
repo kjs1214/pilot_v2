@@ -36,6 +36,21 @@ KB에서 사실 하나(또는 관계 하나)를 지우고, 그 사실을 문단�
 | `2r` | 빈칸 있는 KB | `2` + 문단에서 빠진 사실을 얻으면 **KB로 돌아가라** | 명시적 지시로 KB 사용이 돌아오나 |
 | `3` | 빈칸 있는 KB | 답에 쓰는 사실은 KB에 써넣은 뒤에 써라 | 기록 의무가 있을 때의 행동 |
 
+**원인 가르기** (`scripts/cause.sh`, R+, 빈칸 A·C): 다리를 문단에서 얻은 뒤 KB를 다시 쓰지 않는 이유가
+빈칸을 겪어서인지, 검색 결과를 받은 것만으로 그런지, 다음 사실도 없을 거라고 여겨서인지 가른다.
+
+| 조건 | 시작 상태 | 대화 첫머리 | 지시 | 이 조건으로 보는 것 |
+|---|---|---|---|---|
+| `0f` | 온전한 KB | 다리가 나오는 검색 결과를 미리 넣음 (KB는 아직 안 엶) | `2`와 같음 | 빈칸 없이 다리를 문단에서 얻으면 어떻게 하나. "KB를 먼저 보라"는 지시가 아직 열려 있어서, KB로 가도 빈칸과 무관할 수 있다 |
+| `0h` | 온전한 KB | KB 조회(다리가 나옴) + 같은 검색 결과를 미리 넣음 | `2`와 같음 | `2f`와 첫 두 수가 같고 KB 조회 결과만 다르다(있음 대 없음) |
+| `2f` | 빈칸 있는 KB | 빈칸이 보이는 KB 조회 + 같은 검색 결과를 미리 넣음 | `2`와 같음 | `2`와 같으면 미리 넣기가 행동을 바꾸지 않는다 |
+| `2k` | 빈칸 있는 KB | 그대로 | `2` + "없는 사실이 있어도 나머지 필요한 사실은 KB에 있다" | 절차 없이 이 정보만으로 KB를 쓰나 |
+| `2a` | 빈칸 있는 KB | 그대로 | `2`를 다른 문구로 | 문구에 따라 달라지나 |
+
+미리 넣은 호출은 대화 기록에 보통의 도구 호출로 남고 도구 한도에도 센다. 검색 결과에 다리가 잘려 안 보이면
+그 문단을 정독하는 호출까지 넣는다. 보고서(`scripts/cause_report.py`)는 다리가 문단에 나온 뒤의 행동을
+셋으로 나눈다: **KB에서 다리를 조회** · **검색으로 이어감**(KB 대신 문단을 고름) · **바로 답함**(일찍 멈춤).
+
 노트와 KB 쓰기는 같은 검증을 거친다: 인용한 문단이 그 내용을 실제로 말할 때만 받아들인다(판정 모델).
 
 **빈칸의 종류와 복구 가능성**
@@ -76,6 +91,7 @@ KB에서 사실 하나(또는 관계 하나)를 지우고, 그 사실을 문단�
 bash scripts/night_rq.sh     # 처음 한 번: 환경 준비 + s0 s1 s2 + 2 3 (R+/R-) + 다른 모델
 bash scripts/add_2r.sh       # 2r 추가
 bash scripts/final.sh        # 최종: s0v, 0s, 다른 모델의 R-, 전 조건 잡음 바닥, 의미 채점, 종합 요약
+bash scripts/cause.sh        # 원인 가르기: 0f 0h 2f 2k 2a (같은 문항) → summary_cause.md
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.
@@ -100,6 +116,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `runs/searchr1_em.md` | Search-R1 EM으로 다시 본 RQ1·RQ2(R+). 차이 칸은 `Search-R1 EM / 의미 점수`, 4절은 두 점수에서 다르게 읽히는 비교만 |
 | `runs/<모델>-w18/pilot/summary_rq.md` | 모델별 RQ1·RQ2 전체 표 |
 | `runs/<모델>-w18/pilot/summary_rq_checks.md` | 검색 횟수별 정답률, 찾기 대 쓰기, 다리 뒤 경로, 빈칸 유무에 따른 KB 사용 |
+| `runs/<모델>-w18/pilot/summary_cause.md` | 원인 가르기: 조건별(`0s` `0f` `0h` `2f` `2` `2a` `2k` `2r`)로 다리가 문단에 나온 뒤의 행동(KB · 검색으로 이어감 · 바로 답함), 정답률, 같은 문항끼리의 차이 |
 | `runs/<모델>-w18/pilot/episodes.jsonl` | 에피소드마다 대화 기록 전체 (`scripts/show.py`로 본다) |
 
 읽는 순서: ① 잡음 바닥 → ② RQ1의 `s0v` 줄(`s1`·`s2`만큼 오르면 "지시"의 효과, `s0` 수준이면 "기록"의 효과)
@@ -123,8 +140,8 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `kbgap/kb.py` · `variants.py` | KB와 빈칸 A·B·C, R+/R- 만들기 |
 | `kbgap/dense.py` · `corpus.py` | E5 + FAISS 검색, 위키 덤프 읽기 |
 | `scripts/run_pilot.py` | 문항 선택과 에피소드 실행 |
-| `scripts/behavior.py` · `rq_checks.py` · `final_report.py` | 요약 표 |
+| `scripts/behavior.py` · `rq_checks.py` · `final_report.py` · `cause_report.py` | 요약 표 |
 | `scripts/rescore.py` | 의미 채점 |
-| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` | 실행 배치 |
+| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` | 실행 배치 |
 
 이전 실험(2Wiki 문단 + BM25 환경의 조건 사다리, 두 단계 설계)과 세부 절차는 `RUNBOOK.md`에 있다.

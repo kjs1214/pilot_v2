@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.1"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v (others unchanged)
+PROMPT_VERSION = "v5.3"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -77,6 +77,30 @@ RULES["2b"] = _SEARCH + " The facts that are in the KB are reliable; passages ar
 RULES["2r"] = _SEARCH + (" After a passage gives you a missing fact, go back to the KB: look up the entity "
                          "you just found and continue from the KB.")
 RULES["0s"] = _SEARCH
+
+# Why does the agent not go back to the KB once a passage has given it the bridge entity?
+#   0f : nothing missing; the conversation starts with a search whose results name the bridge, so the
+#        bridge comes from a passage although the KB never failed. The KB has not been looked up yet,
+#        so "look up the KB first" is still open: an agent may go to the KB just to follow that rule.
+#   0h : nothing missing; the conversation starts with the KB lookup of the first-hop subject (a hit:
+#        the bridge is in its triples), then the same search. Same first moves as 2f; only the KB
+#        observation differs (hit vs miss), and no instruction is left open.
+#   2f : first-hop gap; the conversation starts with the KB lookup that shows the gap, then the same
+#        search. 2f is condition 2 with its first steps fixed.
+#   2k : condition 2 + "the other facts you need are still in the KB": what the KB covers, no procedure
+# The prefilled calls are ordinary tool calls in the transcript (same observations, counted in the
+# budget); only the first moves are not the model's choice. R+ only.
+CONDITIONS.update({
+    "0f": dict(search=True, add=None, gap=False, hint=False, full_kb=True,  prefill=("search",)),
+    "0h": dict(search=True, add=None, gap=False, hint=False, full_kb=True,  prefill=("lookup", "search")),
+    "2f": dict(search=True, add=None, gap=False, hint=False, full_kb=False, prefill=("lookup", "search")),
+    "2k": dict(search=True, add=None, gap=False, hint=False, full_kb=False),
+})
+RULES["0f"] = _SEARCH
+RULES["0h"] = _SEARCH
+RULES["2f"] = _SEARCH
+RULES["2k"] = _SEARCH + (" If a fact you need is missing from the KB, the other facts you need are still "
+                         "in the KB.")
 
 FORMAT = (
     "Each turn, think briefly, then end your message with exactly one of these, "
