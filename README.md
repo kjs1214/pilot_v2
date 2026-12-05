@@ -46,10 +46,28 @@ KB에서 사실 하나(또는 관계 하나)를 지우고, 그 사실을 문단�
 | `2f` | 빈칸 있는 KB | 빈칸이 보이는 KB 조회 + 같은 검색 결과를 미리 넣음 | `2`와 같음 | `2`와 같으면 미리 넣기가 행동을 바꾸지 않는다 |
 | `2k` | 빈칸 있는 KB | 그대로 | `2` + "없는 사실이 있어도 나머지 필요한 사실은 KB에 있다" | 절차 없이 이 정보만으로 KB를 쓰나 |
 | `2a` | 빈칸 있는 KB | 그대로 | `2`를 다른 문구로 | 문구에 따라 달라지나 |
+| `0p` | 온전한 KB | KB 조회(다리가 나옴)만 미리 넣음, 검색은 안 넣음 | `2`와 같음 | 통제. `0s`와 같으면 미리 넣기 자체는 행동을 안 바꾼다. `0h`가 `0p`보다 낮으면 그 차이는 사이에 낀 검색 때문이다 |
 
 미리 넣은 호출은 대화 기록에 보통의 도구 호출로 남고 도구 한도에도 센다. 검색 결과에 다리가 잘려 안 보이면
 그 문단을 정독하는 호출까지 넣는다. 보고서(`scripts/cause_report.py`)는 다리가 문단에 나온 뒤의 행동을
 셋으로 나눈다: **KB에서 다리를 조회** · **검색으로 이어감**(KB 대신 문단을 고름) · **바로 답함**(일찍 멈춤).
+4절은 통제(`0s` · `0p` · `0h`)를 같은 문항끼리 비교한다.
+
+**train만으로 만든 KB** (`scripts/extend.sh`): 위 실험의 KB는 dev 문항의 정답 근거(에 train의 근거를 더한 것)로 만들고 사실 하나를 지운 것이다.
+여기서는 KB를 2Wiki **train 문항의 근거 triple만으로** 만든다(이름 별칭도 train에서만). dev의 사실은 하나도 넣지 않고,
+아무것도 지우지 않는다. 문항은 지금까지와 같은 dev 사슬 문항이고, 그 KB에 원래 무엇이 들어 있느냐로 나눈다.
+
+| 구분 | KB에 있는 것 | 대응하는 조건 | 돌리는 조건 |
+|---|---|---|---|
+| `NP` | 두 사실 다 있음 | 빈칸 없음(`0s`) | `2` |
+| `NA` | 첫 고리 사실만 없음 | 빈칸 A·C (KB로 돌아가면 풀림) | `2`, `2r` |
+| `NN` | 둘 다 없음 | KB로 돌아가도 소용없는 경우 | `2`, `2r` |
+| `NB` | 둘째 고리 사실만 없음 | 빈칸 B | 준비만 해 둠(기본으로는 안 돌림) |
+
+KB가 문항을 잘못 이끌 수 있는 경우는 뺀다(질문의 이름이 다른 엔티티로 이어짐, 빈 자리에 다른 값이 있음,
+값이 다른 관계로 새어 나옴). 문항 선택 기준은 본 실험과 같다: 지식만으로 못 맞히고, 두 사실 모두 어떤 문단이
+실제로 말하고(판정 모델), 사슬이 다 있는 KB를 주면 맞힌다. 마지막 확인에만 본 실험의 KB를 쓴다(에이전트에게는
+보이지 않는다). 검색 말뭉치와 검색기는 그대로이고 막는 문단은 없다.
 
 노트와 KB 쓰기는 같은 검증을 거친다: 인용한 문단이 그 내용을 실제로 말할 때만 받아들인다(판정 모델).
 
@@ -92,6 +110,7 @@ bash scripts/night_rq.sh     # 처음 한 번: 환경 준비 + s0 s1 s2 + 2 3 (R
 bash scripts/add_2r.sh       # 2r 추가
 bash scripts/final.sh        # 최종: s0v, 0s, 다른 모델의 R-, 전 조건 잡음 바닥, 의미 채점, 종합 요약
 bash scripts/cause.sh        # 원인 가르기: 0f 0h 2f 2k 2a (같은 문항) → summary_cause.md
+bash scripts/extend.sh       # 통제 0p + 안 돌린 모델의 원인 조건, train만으로 만든 KB → summary_trainkb.md
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.
@@ -116,7 +135,9 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `runs/searchr1_em.md` | Search-R1 EM으로 다시 본 RQ1·RQ2(R+). 차이 칸은 `Search-R1 EM / 의미 점수`, 4절은 두 점수에서 다르게 읽히는 비교만 |
 | `runs/<모델>-w18/pilot/summary_rq.md` | 모델별 RQ1·RQ2 전체 표 |
 | `runs/<모델>-w18/pilot/summary_rq_checks.md` | 검색 횟수별 정답률, 찾기 대 쓰기, 다리 뒤 경로, 빈칸 유무에 따른 KB 사용 |
-| `runs/<모델>-w18/pilot/summary_cause.md` | 원인 가르기: 조건별(`0s` `0f` `0h` `2f` `2` `2a` `2k` `2r`)로 다리가 문단에 나온 뒤의 행동(KB · 검색으로 이어감 · 바로 답함), 정답률, 같은 문항끼리의 차이 |
+| `runs/<모델>-w18/pilot/summary_cause.md` | 원인 가르기: 조건별(`0s` `0p` `0f` `0h` `2f` `2` `2a` `2k` `2r`)로 다리가 문단에 나온 뒤의 행동(KB · 검색으로 이어감 · 바로 답함), 정답률, 같은 문항끼리의 차이, 4절은 미리 넣기 통제 |
+| `runs/trainkb_summary.md` | **train만으로 만든 KB, 모델을 한 장에.** `NP`의 KB 사용, `NA`·`NN`에서 다리가 문단에 나온 뒤 KB로 돌아간 비율과 EM(`2` → `2r`) |
+| `runs/<모델>-w18/trainkb/summary_trainkb.md` | 모델별: 0 문항 선택 · 1 행동(KB · 검색으로 이어감 · 바로 답함, X가 KB에 있는 정도별) · 2 정답률 · 3 `2r − 2` · 4 본 실험(지운 빈칸)과 나란히 |
 | `runs/<모델>-w18/pilot/episodes.jsonl` | 에피소드마다 대화 기록 전체 (`scripts/show.py`로 본다) |
 
 읽는 순서: ① 잡음 바닥 → ② RQ1의 `s0v` 줄(`s1`·`s2`만큼 오르면 "지시"의 효과, `s0` 수준이면 "기록"의 효과)
@@ -126,6 +147,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 ## 7. 한계
 
 - 데이터는 2WikiMultiHopQA 하나이고 질문이 템플릿이다. KB는 그 근거 triple이라 희박하고, 빈칸 A·C에서는 출발 엔티티가 비어 보인다.
+- 본 실험의 KB는 dev 문항의 정답 근거에서 나왔다. train만으로 만든 KB는 이 점을 덜어 주지만 같은 데이터셋의 다른 분할이다.
 - R-는 "주어와 값이 함께 나오는 문단"만 막는다. 다른 이름으로 적힌 문단은 남을 수 있다.
 - 판정(쓰기 검증, 의미 채점)은 LLM이 한다. 의미 채점은 Qwen3-32B 하나가 모든 모델을 채점한다.
 - KB의 엔티티 이름이 2Wiki 정답 문자열과 같다. 그래서 정확 일치 계열 점수(엄격, Search-R1 EM)는 KB에서 읽은 답에 유리하고, 문단에서 읽은 답은 맞아도 표기가 달라 틀린 것으로 셀 수 있다(`runs/searchr1_em.md` 3절).
@@ -140,8 +162,9 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `kbgap/kb.py` · `variants.py` | KB와 빈칸 A·B·C, R+/R- 만들기 |
 | `kbgap/dense.py` · `corpus.py` | E5 + FAISS 검색, 위키 덤프 읽기 |
 | `scripts/run_pilot.py` | 문항 선택과 에피소드 실행 |
-| `scripts/behavior.py` · `rq_checks.py` · `final_report.py` · `cause_report.py` | 요약 표 |
+| `scripts/prepare_trainkb.py` · `run_trainkb.py` | train만으로 만든 KB: 데이터 준비, 문항 선택과 에피소드 실행 |
+| `scripts/behavior.py` · `rq_checks.py` · `final_report.py` · `cause_report.py` · `trainkb_report.py` | 요약 표 |
 | `scripts/rescore.py` | 의미 채점 |
-| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` | 실행 배치 |
+| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` | 실행 배치 |
 
 이전 실험(2Wiki 문단 + BM25 환경의 조건 사다리, 두 단계 설계)과 세부 절차는 `RUNBOOK.md`에 있다.

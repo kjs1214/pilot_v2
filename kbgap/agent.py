@@ -355,7 +355,7 @@ class Episode:
             blocks.append(f"[P{h['id']}] {shown}")
         return "\n\n".join(blocks)
 
-    # -- prefilled first moves (conditions 0f, 0h, 2f)
+    # -- prefilled first moves (conditions 0f, 0h, 2f, 0p)
     def _prefill_search(self, query: str) -> str:
         """The real top-k for the query; if none of them is a passage judged to state the first-hop
         fact, the first such passage takes the last slot, so the bridge comes from a passage."""
@@ -370,7 +370,7 @@ class Episode:
 
     def _prefill(self, messages: list) -> int:
         """Write the condition's first tool calls and their observations into the transcript, as if
-        the agent had made them: a KB lookup of the first-hop subject (0h, 2f) and a search for the
+        the agent had made them: a KB lookup of the first-hop subject (0h, 2f, 0p) and a search for the
         first-hop fact (0f, 0h, 2f). If the bridge is cut off in the search results, the passage that
         states it is read in full. Returns the number of tool calls (they count against the budget)."""
         inst = self.inst
@@ -479,7 +479,7 @@ class Episode:
         gap_events: list[tuple] = []      # (statements in this turn, tool called in this turn)
         fmt_errors, consecutive_fmt, lenient = 0, 0, 0
         prediction, finish = "unknown", "budget"
-        n_tool = self._prefill(messages)          # 0 unless the condition fixes the first moves (0f, 0h, 2f)
+        n_tool = self._prefill(messages)          # 0 unless the condition fixes the first moves (0f, 0h, 2f, 0p)
         while True:
             try:
                 out = self.llm.chat(messages, meta=self.meta)

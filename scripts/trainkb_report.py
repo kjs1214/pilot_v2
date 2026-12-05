@@ -1,0 +1,337 @@
+"""Train-only KB: does the agent use the KB the same way when no fact was deleted on purpose?
+
+python scripts/trainkb_report.py runs/qwen3-32b-w18 [runs/<other>-w18 ...] [--out runs/trainkb_summary.md]
+Reads <run>/trainkb/ (scripts/run_trainkb.py), writes <run>/trainkb/summary_trainkb.md and
+<run>/trainkb/searchr1_em.jsonl, and prints one page per model plus a table across models.
+
+The KB is built from the 2Wiki train split alone; the questions are dev chain questions
+X --r1--> D --r2--> Y, grouped by what that KB happens to contain:
+  NP  both chain facts are in the KB                     (nothing missing; compare with 0s)
+  NA  the first-hop fact is missing, the second is there  (compare with gaps A and C)
+  NN  both are missing                                    (going back to the KB finds nothing)
+What the agent did after a passage showed the bridge D is classified as in scripts/cause_report.py:
+  KB            looked D up in the KB
+  searched on   no such lookup, at least one more search
+  answered      no further search and no such lookup
+D is recognised under its KB name or its Wikipedia page title (the passages use the page title; the
+train-only KB does not know every title as an alias). summary_cause.md matches the KB name only.
+Accuracy: lenient (exact / contains / same entity), Search-R1 EM (FlashRAG golden answers) and the
+judge's semantic score when <run>/trainkb/semantic.jsonl exists.
+"""
+import argparse
+import json
+import os
+import sys
+from collections import Counter, defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import behavior as B  # noqa: E402
+import cause_report as CR  # noqa: E402
+from kbgap.pipeline import read_jsonl  # noqa: E402
+from kbgap.searchr1_em import em_check  # noqa: E402
+
+CAT_NAME = {"NP": "NP both facts in the KB", "NA": "NA first-hop fact missing", "NB": "NB second-hop fact missing",
+            "NN": "NN both facts missing"}
+X_NAME = {"absent": "X is not in the KB at all", "no_subject": "X is known only as an object",
+          "other_facts": "X has other facts"}
+PATHS = ("kb", "search", "answer", "other")
+pct, mean = CR.pct, CR.mean
+
+
+def load_gold(path):
+    """FlashRAG golden answers by question text; {} if the file cannot be had (then the 2Wiki answer alone)."""
+    try:
+        import score_searchr1 as S
+        return S, S.load_gold(S.flashrag_path(path))
+    except Exception as e:  # noqa: BLE001
+        print(f"[trainkb] no FlashRAG golden answers ({type(e).__name__}: {e}); Search-R1 EM uses the 2Wiki answer only")
+        import score_searchr1 as S
+        return S, {}
+
+
+def path_of(e, d_names, x_names):
+    """(what the agent did after a passage showed D or None, looked D up at any point, searches).
+    Same rules as cause_report.classify, with D (and X) recognised under every given name."""
+    acts = B.actions(e)
+    d_keys = [k for k in (B.key(n) for n in d_names) if k]
+
+    def is_d(ent):
+        return any(B.same(ent, n) for n in d_names)
+    lookup = any(n == "kb_lookup" and is_d(CR.entity_of(a)) for n, a, _ in acts)
+    searches = sum(n == "search" for n, _, _ in acts)
+    at = next((i for i, (n, _, o) in enumerate(acts)
+               if n in ("search", "read") and any(k in B.key(o) for k in d_keys)), None)
+    if at is None:
+        return None, lookup, searches
+    other = searched = False
+    for n, a, obs in acts[at + 1:]:
+        if n == "kb_lookup":
+            ent = CR.entity_of(a)
+            if is_d(ent):
+                return "kb", lookup, searches
+            if not (any(B.same(ent, x) for x in x_names) or set(x_names) & CR.kb_subjects(obs)):
+                other = True            # some other entity (a second look at X is not counted as one)
+        elif n == "search":
+            searched = True
+    if other:
+        return "other", lookup, searches
+    return ("search" if searched else "answer"), lookup, searches
+
+
+def load_run(run_dir, S, by_q):
+    d = os.path.join(run_dir, "trainkb")
+    sem = CR.load_scores(os.path.join(d, "semantic.jsonl"), "sem") or {}
+    eps = []
+    with open(os.path.join(d, "episodes.jsonl"), encoding="utf-8") as f, \
+            open(os.path.join(d, "searchr1_em.jsonl"), "w", encoding="utf-8") as out:
+        for line in f:
+            if not line.strip():
+                continue
+            e = json.loads(line)
+            if e.get("fact_hop") == 1:
+                e["_path"], e["_lookup"], e["_searches"] = path_of(
+                    e, [e["gold_fill"], e.get("title1")], [e["gap"][0], e.get("title0")])
+            else:
+                e["_path"], e["_lookup"] = None, None
+                e["_searches"] = sum(n == "search" for n, _, _ in B.actions(e))
+            golds, _, _ = S.gold_for(e, by_q)
+            pred = S.answer_of(e)
+            e["_em"] = float(em_check(pred, golds)) if pred is not None else 0.0
+            e["_sem"] = sem.get((e["key"], e["condition"]))
+            out.write(json.dumps({"key": e["key"], "condition": e["condition"], "answer": pred, "em": e["_em"],
+                                  "n_gold": len(golds)}, ensure_ascii=False) + "\n")
+            e.pop("messages", None)
+            eps.append(e)
+    return eps
+
+
+def best(e):
+    """The judge's semantic score when the episode has one, else lenient."""
+    return e["_sem"] if e["_sem"] is not None else B.lenient(e)
+
+
+def sem_cell(xs):
+    return pct(mean(e["_sem"] for e in xs)) if xs and all(e["_sem"] is not None for e in xs) else "–"
+
+
+def ci(vals, scale=100.0, digits=1):
+    if not vals:
+        return "–"
+    m, lo, hi = B.boot(vals)
+    return f"{scale * m:+.{digits}f} [{scale * lo:+.{digits}f}, {scale * hi:+.{digits}f}]"
+
+
+def constructed(run_dir, titles):
+    """The same measures on the constructed gaps of the main run (R+, gaps A and C pooled), if it is there.
+    titles: instance key -> (page title of X, page title of D), so that D is matched as it is here."""
+    path = os.path.join(run_dir, "pilot", "episodes.jsonl")
+    if not os.path.exists(path):
+        return None
+    em = CR.load_scores(os.path.join(run_dir, "pilot", "searchr1_em.jsonl"), "em") or {}
+    out = defaultdict(lambda: {"n": 0, "shown": 0, "kb": 0, "lookup": 0, "em": []})
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if '"rmode": "R+"' not in line or not any(f'"condition": "{c}"' in line for c in ("0s", "2", "2r")):
+                continue                     # cheap pre-filter: most lines are other conditions
+            e = json.loads(line)
+            c = e["condition"]
+            if c not in ("0s", "2", "2r") or e["variant"] not in ("A", "C") or e["rmode"] != "R+":
+                continue
+            o = out[c]
+            o["n"] += 1
+            t0, t1 = titles.get(e["key"], (None, None))
+            p, lk, _ = path_of(e, [e["gold_fill"], t1], [e["gap"][0], t0])
+            o["lookup"] += lk
+            o["shown"] += p is not None
+            o["kb"] += p == "kb"
+            v = em.get((e["key"], c))
+            if v is not None:
+                o["em"].append(v)
+    return out
+
+
+def report(run_dir, S, by_q, titles):
+    d = os.path.join(run_dir, "trainkb")
+    eps = load_run(run_dir, S, by_q)
+    by = defaultdict(list)
+    for e in eps:
+        by[(e["cat"], e["condition"])].append(e)
+    cats = [c for c in ("NP", "NA", "NB", "NN") if any(k[0] == c for k in by)]
+    name = os.path.basename(run_dir.rstrip("/"))
+    model = Counter(e.get("model", "?") for e in eps).most_common(1)[0][0] if eps else "?"
+    L = [f"# Train-only KB — {name} ({model})\n",
+         "The KB holds the evidence triples of the 2Wiki train questions only; no dev fact is in it and nothing "
+         "was deleted. Questions: dev chain questions, grouped by what that KB contains. Same corpus and search "
+         "as the main runs; nothing is blocked.\n"]
+
+    sel = read_jsonl(os.path.join(d, "selection.jsonl"))
+    if sel:
+        L.append("## 0. Selection\n")
+        L.append("| category | tried | accepted | used | closed-book correct | a chain fact not stated in a passage | "
+                 "wrong with the whole chain in the KB |")
+        L.append("|---|---|---|---|---|---|---|")
+        for c in cats:
+            rows = [r for r in sel if r["cat"] == c]
+            why = Counter(r["reason"] for r in rows)
+            used = len({e["qid"] for e in eps if e["cat"] == c})
+            L.append(f"| {CAT_NAME[c]} | {len(rows)} | {why['ok']} | {used} | {why['closed_book_correct']} | "
+                     f"{why['source_not_stated']} | {why['full_kb_wrong']} |")
+
+    L.append("\n## 1. What the agent did (%)\n")
+    L.append("\"looked D up\": share of all episodes with a KB lookup of the bridge D. The columns after "
+             "\"a passage showed D\" are shares of those episodes.\n")
+    L.append("| category | cond | n | looked D up in the KB | a passage showed D | then: KB | then: searched on | "
+             "then: answered right away | then: other KB entity only | tool calls | searches |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    for c in cats:
+        for cond in sorted({k[1] for k in by if k[0] == c}):
+            xs = by[(c, cond)]
+            if xs[0].get("fact_hop") != 1:
+                L.append(f"| {CAT_NAME[c]} | {cond} | {len(xs)} | – | – | – | – | – | – | "
+                         f"{mean(e['n_tool_calls'] for e in xs):.2f} | {mean(e['_searches'] for e in xs):.2f} |")
+                continue
+            found = [e for e in xs if e["_path"] is not None]
+            n = Counter(e["_path"] for e in found)
+            share = [pct(n[p] / len(found)) if found else "–" for p in PATHS]
+            L.append(f"| {CAT_NAME[c]} | {cond} | {len(xs)} | {pct(mean(e['_lookup'] for e in xs))} | "
+                     f"{pct(len(found) / len(xs))} | " + " | ".join(share) +
+                     f" | {mean(e['n_tool_calls'] for e in xs):.2f} | {mean(e['_searches'] for e in xs):.2f} |")
+
+    if any(k[0] == "NA" for k in by):
+        L.append("\n### NA by what the KB has for the question's subject X (episodes where a passage showed D)\n")
+        L.append("| cond | X in the KB | n | KB | searched on | answered right away |")
+        L.append("|---|---|---|---|---|---|")
+        for cond in sorted({k[1] for k in by if k[0] == "NA"}):
+            for st in ("absent", "no_subject", "other_facts"):
+                found = [e for e in by[("NA", cond)] if e["_path"] is not None and e.get("x_status") == st]
+                if not found:
+                    continue
+                n = Counter(e["_path"] for e in found)
+                L.append(f"| {cond} | {X_NAME[st]} | {len(found)} | " +
+                         " | ".join(pct(n[p] / len(found)) for p in ("kb", "search", "answer")) + " |")
+
+    L.append("\n## 2. Accuracy (%)\n")
+    L.append("By path: the judge's semantic score when the episode has one, else lenient.\n")
+    L.append("| category | cond | n | lenient | Search-R1 EM | semantic | by path: KB / searched on / answered right away |")
+    L.append("|---|---|---|---|---|---|---|")
+    for c in cats:
+        for cond in sorted({k[1] for k in by if k[0] == c}):
+            xs = by[(c, cond)]
+            paths = "–"
+            if xs[0].get("fact_hop") == 1 and any(e["_path"] for e in xs):
+                paths = " / ".join(f"{pct(mean(best(e) for e in xs if e['_path'] == p))} "
+                                   f"(n={sum(e['_path'] == p for e in xs)})" for p in ("kb", "search", "answer"))
+            L.append(f"| {CAT_NAME[c]} | {cond} | {len(xs)} | {pct(mean(map(B.lenient, xs)))} | "
+                     f"{pct(mean(e['_em'] for e in xs))} | {sem_cell(xs)} | {paths} |")
+
+    rows = []
+    for c in cats:
+        a = {e["qid"]: e for e in by.get((c, "2r"), [])}
+        b = {e["qid"]: e for e in by.get((c, "2"), [])}
+        qs = sorted(set(a) & set(b))
+        if not qs:
+            continue
+        both_sem = all(a[q]["_sem"] is not None and b[q]["_sem"] is not None for q in qs)
+        rows.append(f"| {CAT_NAME[c]} | {len(qs)} | {ci([float(a[q]['_lookup']) - float(b[q]['_lookup']) for q in qs])} | "
+                    f"{ci([B.lenient(a[q]) - B.lenient(b[q]) for q in qs])} | "
+                    f"{ci([a[q]['_em'] - b[q]['_em'] for q in qs])} | "
+                    + (ci([a[q]['_sem'] - b[q]['_sem'] for q in qs]) if both_sem else "–") +
+                    f" | {ci([float(a[q]['n_tool_calls'] - b[q]['n_tool_calls']) for q in qs], 1.0, 2)} |")
+    if rows:
+        L.append("\n## 3. \"Go back to the KB\" (2r − 2), same questions (pp or calls, 95% CI)\n")
+        L.append("| category | n | Δ looked D up in the KB | Δ lenient | Δ Search-R1 EM | Δ semantic | Δ tool calls |")
+        L.append("|---|---|---|---|---|---|---|")
+        L += rows
+
+    try:
+        con = constructed(run_dir, titles)
+    except Exception as e:  # noqa: BLE001
+        con = None
+        print(f"[trainkb] main-run comparison skipped ({type(e).__name__}: {e})")
+    if con:
+        def con_cell(c, k, denom):
+            o = con.get(c)
+            return f"{pct(o[k] / o[denom])} (n={o[denom]})" if o and o[denom] else "–"
+
+        def nat_cell(c, cond, f, flt=lambda e: True):
+            xs = [e for e in by.get((c, cond), []) if flt(e)]
+            return f"{pct(mean(map(f, xs)))} (n={len(xs)})" if xs else "–"
+
+        def con_em(c):
+            o = con.get(c)
+            return f"{pct(mean(o['em']))} (n={len(o['em'])})" if o and o["em"] else "–"
+        shown = lambda e: e["_path"] is not None      # noqa: E731
+        L.append("\n## 4. Next to the constructed gaps of the main run (%)\n")
+        L.append("Constructed: the KB of the main runs (dev + train triples) with one fact deleted, gaps A and C "
+                 "pooled, R+. Train-only: this run. The questions differ. D counts under its KB name or its page "
+                 "title in both columns"
+                 + ("" if titles else " (page titles of the main run were not found: KB name only there)")
+                 + ", so the constructed numbers can be slightly above those of summary_cause.md.\n")
+        L.append("| measure | constructed gap | train-only KB |")
+        L.append("|---|---|---|")
+        L.append(f"| nothing missing: looked D up in the KB | 0s: {con_cell('0s', 'lookup', 'n')} | "
+                 f"NP, cond 2: {nat_cell('NP', '2', lambda e: float(e['_lookup']))} |")
+        for cond in ("2", "2r"):
+            L.append(f"| first-hop fact missing, cond {cond}: back to the KB after a passage showed D | "
+                     f"{con_cell(cond, 'kb', 'shown')} | "
+                     f"NA: {nat_cell('NA', cond, lambda e: float(e['_path'] == 'kb'), shown)} |")
+            L.append(f"| first-hop fact missing, cond {cond}: Search-R1 EM | {con_em(cond)} | "
+                     f"NA: {nat_cell('NA', cond, lambda e: e['_em'])} |")
+
+    md = "\n".join(L) + "\n"
+    with open(os.path.join(d, "summary_trainkb.md"), "w", encoding="utf-8") as f:
+        f.write(md)
+    return md, by, name
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("runs", nargs="+", help="run directories, e.g. runs/qwen3-32b-w18")
+    ap.add_argument("--flashrag", default=os.path.join("data", "flashrag", "2wikimultihopqa", "dev.jsonl"))
+    ap.add_argument("--ref-data-dir", default="data_wiki18",
+                    help="data dir of the main runs (page titles for the comparison in section 4)")
+    ap.add_argument("--out", default=None, help="write every page and the cross-model table here")
+    a = ap.parse_args()
+    paths = [r for r in a.runs if os.path.exists(os.path.join(r, "trainkb", "episodes.jsonl"))]
+    for r in a.runs:
+        if r not in paths:
+            print(f"[trainkb] no episodes in {r}/trainkb (skipped)")
+    if not paths:
+        raise SystemExit("no train-only-KB runs found")
+    S, by_q = load_gold(a.flashrag)
+    titles = {r["key"]: (r.get("title0"), r.get("title1"))
+              for r in read_jsonl(os.path.join(a.ref_data_dir, "instances.jsonl"))}
+    pages, rows = [], []
+    for r in paths:
+        md, by, name = report(r, S, by_q, titles)
+        print(md)
+        pages.append(md)
+
+        def cell(c, cond, f, flt=lambda e: True):
+            xs = [e for e in by.get((c, cond), []) if flt(e)]
+            return pct(mean(map(f, xs))) if xs else "–"
+        shown = lambda e: e["_path"] is not None      # noqa: E731
+        kb = lambda e: float(e["_path"] == "kb")      # noqa: E731
+        em = lambda e: e["_em"]                       # noqa: E731
+        rows.append(f"| {name} | {cell('NP', '2', lambda e: float(e['_lookup']))} | "
+                    f"{cell('NA', '2', kb, shown)} → {cell('NA', '2r', kb, shown)} | "
+                    f"{cell('NA', '2', em)} → {cell('NA', '2r', em)} | "
+                    f"{cell('NN', '2', kb, shown)} → {cell('NN', '2r', kb, shown)} | "
+                    f"{cell('NN', '2', em)} → {cell('NN', '2r', em)} |")
+    table = "\n".join([
+        "# Train-only KB — across models (%)\n",
+        "\"back to the KB\": looked the bridge D up in the KB after a passage showed it. a → b: cond 2 → cond 2r "
+        "(\"go back to the KB\").\n",
+        "| model | NP: looked D up in the KB | NA: back to the KB | NA: Search-R1 EM | "
+        "NN: back to the KB (finds nothing) | NN: Search-R1 EM |",
+        "|---|---|---|---|---|---|"] + rows) + "\n"
+    print(table)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            f.write(table + "\n" + "\n".join(pages))
+        print(f"[trainkb] wrote {a.out}")
+
+
+if __name__ == "__main__":
+    main()

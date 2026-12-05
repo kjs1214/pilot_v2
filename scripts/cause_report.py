@@ -3,8 +3,11 @@
 python scripts/cause_report.py runs/qwen3-32b-w18 [runs/<other>-w18 ...]
 Writes <run>/pilot/summary_cause.md for each run and prints it.
 
-Conditions (R+, first-hop gaps A and C; 0s, 0f and 0h have nothing missing and run once per question):
+Conditions (R+, first-hop gaps A and C; 0s, 0p, 0f and 0h have nothing missing and run once per question):
   0s  nothing missing, the agent's own moves          (the bridge normally comes from the KB)
+  0p  nothing missing, first move the KB lookup of the first-hop subject (a hit), nothing else
+      -> 0s with its first move fixed; with 0h it separates "the first moves were not the model's
+      own" from "a passage search came in between" (section 4)
   0f  nothing missing, first move a search that names the bridge  -> bridge from a passage, no KB miss;
       the KB has not been looked up yet, so "look up the KB first" is still open
   0h  nothing missing, first moves the KB lookup (a hit) + the same search -> same first moves as 2f,
@@ -38,6 +41,7 @@ import behavior as B  # noqa: E402
 
 CONDS = [
     ("0s", "nothing missing, own moves"),
+    ("0p", "nothing missing, prefilled KB hit only"),
     ("0f", "nothing missing, prefilled search (bridge from a passage, KB not opened yet)"),
     ("0h", "nothing missing, prefilled KB hit + search"),
     ("2f", "gap, prefilled KB miss + search"),
@@ -133,8 +137,11 @@ def report(run_dir):
             if e.get("rmode") != "R+" or e["condition"] not in wanted or e["variant"] not in ("A", "C"):
                 continue
             e.pop("judge_trace", None)
-            if e["condition"] == "0s":
-                e["_path"], e["_restart"] = ("kb" if looked_up_bridge(e) else "none"), False
+            e["_lk"] = looked_up_bridge(e)
+            pre = B.CONDITIONS[e["condition"]].get("prefill") or ()
+            e["_own_search"] = sum(n == "search" for n, _, _ in B.actions(e)) - int("search" in pre)
+            if e["condition"] in ("0s", "0p"):
+                e["_path"], e["_restart"] = ("kb" if e["_lk"] else "none"), False
             else:
                 e["_path"], e["_restart"] = classify(e)
             e.pop("messages", None)
@@ -153,8 +160,8 @@ def report(run_dir):
     name = os.path.basename(run_dir.rstrip("/"))
     L = [f"# Cause experiment — {name}\n",
          "## 1. What the agent did after a passage showed the bridge (%)\n",
-         "Gaps A and C pooled; 0s, 0f and 0h once per question. 0s: share of episodes with a KB lookup of the "
-         "bridge (its bridge comes from the KB).\n",
+         "Gaps A and C pooled; 0s, 0p, 0f and 0h once per question. 0s and 0p: share of episodes with a KB lookup "
+         "of the bridge (their bridge comes from the KB).\n",
          "| cond | what | n | bridge shown by a passage | KB: looked the bridge up | of which after "
          "re-looking up the subject | searched on | answered right away | other KB entity only | KB by gap A / C |",
          "|---|---|---|---|---|---|---|---|---|---|"]
@@ -163,7 +170,7 @@ def report(run_dir):
         if not xs:
             L.append(f"| {c} | {what} | 0 | – | – | – | – | – | – | – |")
             continue
-        if c == "0s":
+        if c in ("0s", "0p"):
             L.append(f"| {c} | {what} | {len(xs)} | – | {pct(mean(e['_path'] == 'kb' for e in xs))} | – | – | – | – | – |")
             continue
         found = [e for e in xs if e["_path"] is not None]
@@ -182,7 +189,7 @@ def report(run_dir):
         xs = eps.get(c, [])
         if not xs:
             continue
-        by = "–" if c == "0s" else " / ".join(
+        by = "–" if c in ("0s", "0p") else " / ".join(
             f"{pct(best([e for e in xs if e['_path'] == k]))} (n={sum(e['_path'] == k for e in xs)})"
             for k in ("kb", "search", "answer"))
         L.append(f"| {c} | {len(xs)} | {pct(mean(map(B.lenient, xs)))} | {pct(score(xs, em))} | "
@@ -205,6 +212,30 @@ def report(run_dir):
             cells.append(f"{100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]")
         L.append(f"| {c2} − {c1} | {what} | {len(ks)} | " + " | ".join(cells) + " |")
 
+    if eps.get("0p"):
+        L.append("\n## 4. Were the prefilled moves themselves the cause? (nothing missing, same questions)\n")
+        L.append("Share of episodes with a KB lookup of the bridge at any point. 0s: the model's own moves. "
+                 "0p: the KB lookup of the first-hop subject is prefilled (a hit), nothing else. "
+                 "0h: that lookup and a search are prefilled.\n")
+        L.append("| cond | n | looked the bridge up in the KB | searches of its own / ep | lenient | EM | semantic |")
+        L.append("|---|---|---|---|---|---|---|")
+        for c in ("0s", "0p", "0h"):
+            xs = eps.get(c, [])
+            if xs:
+                L.append(f"| {c} | {len(xs)} | {pct(mean(e['_lk'] for e in xs))} | "
+                         f"{mean(e['_own_search'] for e in xs):.2f} | {pct(mean(map(B.lenient, xs)))} | "
+                         f"{pct(score(xs, em))} | {pct(score(xs, sem))} |")
+        L.append("\n| contrast | what | n | Δ looked the bridge up (pp, 95% CI) |")
+        L.append("|---|---|---|---|")
+        by_q = {c: {e["qid"]: e for e in eps.get(c, [])} for c in ("0s", "0p", "0h")}
+        for c2, c1, what in (("0p", "0s", "the prefilling itself: prefilled KB hit vs own moves"),
+                             ("0h", "0p", "a search in between: prefilled hit + search vs prefilled hit"),
+                             ("0h", "0s", "both together")):
+            qs = sorted(set(by_q[c2]) & set(by_q[c1]))
+            if qs:
+                m, lo, hi = B.boot([float(by_q[c2][q]["_lk"]) - float(by_q[c1][q]["_lk"]) for q in qs])
+                L.append(f"| {c2} − {c1} | {what} | {len(qs)} | {100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}] |")
+
     pre = [e for c in PREFILL_BASE for e in eps.get(c, [])]
     if pre:
         read = mean(e.get("prefill_calls", 0) > PREFILL_BASE[e["condition"]] for e in pre)
@@ -215,7 +246,8 @@ def report(run_dir):
              "from the KB as well). 0f: read the KB column together with the restart column - starting over in "
              "the KB follows the \"KB first\" rule and says little about the miss. 2k near 2r: what the agent "
              "believes the KB covers matters. 2a and 2f near 2: wording and prefilled moves do not change "
-             "the behaviour.")
+             "the behaviour. Section 4: 0p near 0s with 0h far below 0p means the drop comes from the search in "
+             "between, not from the first moves being prefilled.")
     md = "\n".join(L) + "\n"
     with open(os.path.join(d, "summary_cause.md"), "w", encoding="utf-8") as f:
         f.write(md)

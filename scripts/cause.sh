@@ -4,7 +4,7 @@
 # (same questions, R+, first-hop gaps A and C). Finished episodes are skipped, so an interrupted job
 # continues with the same command. What the conditions are: scripts/cause_report.py.
 # Usage:  bash scripts/cause.sh
-#   CAUSE_CONDS="0f,0h,2f,2k,2a"      conditions to add
+#   CAUSE_CONDS="0f,0h,2f,2k,2a"      conditions to add (0p, the control without the search: scripts/extend.sh)
 #   OTHER_MODELS="Qwen/Qwen3-14B ..."  also run them on the main model's question pool (default: none)
 #   NO_RESCORE=1                       skip the semantic re-scoring (the judge is the main model)
 #
@@ -57,8 +57,10 @@ if [ -z "${NO_RESCORE:-}" ]; then
   stage "4 semantic scores (judge: $MAIN_MODEL)" run "$MAIN_MODEL" rescore RESCORE_DIRS="${DIRS# }"
 fi
 RUN_DIRS=""; for t in "${TAGS[@]}"; do RUN_DIRS="$RUN_DIRS $RUNS_DIR/$t"; done
+ALL_RUNS=""          # the cross-model page covers every model that has a main run, not only this job's
+for d in "$RUNS_DIR"/*-w18; do [ -s "$d/pilot/episodes.jsonl" ] && ALL_RUNS="$ALL_RUNS $d"; done
 # shellcheck disable=SC2086
-stage "5 Search-R1 EM" "$PY" scripts/score_searchr1.py $RUN_DIRS --out "$RUNS_DIR/searchr1_em.md"
+stage "5 Search-R1 EM" "$PY" scripts/score_searchr1.py $ALL_RUNS --out "$RUNS_DIR/searchr1_em.md"
 
 echo; echo "################ [cause] REPORT"
 # shellcheck disable=SC2086

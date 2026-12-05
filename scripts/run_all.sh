@@ -9,6 +9,8 @@
 #   pilot   Stage 2, main pilot.    N (300) questions x gaps A/B/C x conditions 1,2,2p,3,3h,G  (R+ only).
 #           mini and pilot share one directory: pilot continues where mini stopped.
 #   repeat  Noise floor. Condition 2 once more on the first N_REP (100) pilot questions.
+#   trainkb Episodes on the KB built from the 2Wiki train split only (DATA_DIR = the data dir made by
+#           scripts/prepare_trainkb.py, REF_DATA = the data dir of the main runs). See scripts/extend.sh.
 #   report  Re-run the analysis (adds the noise floor table if repeat exists).
 #
 # Dev questions are never reused: mini/pilot exclude runs/<TAG>/dev/selection.jsonl automatically.
@@ -95,7 +97,7 @@ report () {   # the summary is printed too, so it is readable from the job log
   summaries "$RUN/pilot" "$RUN/repeat"
 }
 
-case "$PHASE" in dev|mini|pilot|repeat|rescore) ensure_ready;; esac
+case "$PHASE" in dev|mini|pilot|repeat|rescore|trainkb) ensure_ready;; esac
 
 case "$PHASE" in
   oracle)
@@ -142,6 +144,22 @@ case "$PHASE" in
     episodes "$RUN/repeat" "$N_REP" "$SEED" "${REPEAT_CONDITIONS:-2}"
     report
     ;;
+  trainkb)   # train-only KB: N questions per category (NP / NA / NN), results in runs/<TAG>/trainkb
+    [ -s "$DATA_DIR/trainkb.jsonl" ] || { echo "[run_all] no $DATA_DIR/trainkb.jsonl: run scripts/prepare_trainkb.py first"; exit 1; }
+    start_llm
+    think=(); if [ "$NO_THINKING" = "1" ]; then think=(--no-thinking); fi
+    pool=(); if [ -n "${TRAINKB_POOL_FROM:-}" ] && [ -s "${TRAINKB_POOL_FROM}" ]; then pool=(--pool-from "$TRAINKB_POOL_FROM"); fi
+    mkdir -p "$RUN/trainkb"
+    echo "$(ts)  phase=$PHASE  server: ${LLM_SETTINGS:-?}  no_thinking=$NO_THINKING" >> "$RUN/trainkb/server.txt"
+    echo "[$(ts)] $RUN/trainkb  n=$N per category  cats=${TRAINKB_CATS:-NP,NA,NN}"
+    t0=$SECONDS
+    "$PY" scripts/run_trainkb.py --data-dir "$DATA_DIR" --ref-data-dir "${REF_DATA:?set REF_DATA}" \
+      --out "$RUN/trainkb" --model "$SERVED_NAME" --base-url "http://localhost:$PORT/v1" --n "$N" --seed "$SEED" \
+      --workers "$WORKERS" --save-messages --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" \
+      ${FREE_WRITES:+--free-writes} ${TRAINKB_CATS:+--cats "$TRAINKB_CATS"} ${TRAINKB_CONDS:+--conds "$TRAINKB_CONDS"} \
+      ${think[@]+"${think[@]}"} ${pool[@]+"${pool[@]}"}
+    echo "[$(ts)] finished $RUN/trainkb in $(( SECONDS - t0 ))s"
+    ;;
   rescore)   # RESCORE_DIRS="runs/a/pilot runs/b/pilot ...": semantic scores from this model as the one judge
     start_llm
     think=(); if [ "$NO_THINKING" = "1" ]; then think=(--no-thinking); fi
@@ -153,7 +171,7 @@ case "$PHASE" in
     report
     ;;
   *)
-    sed -n '2,17p' "$0"; exit 1
+    sed -n '2,19p' "$0"; exit 1
     ;;
 esac
 echo "[run_all] $PHASE done"

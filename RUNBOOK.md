@@ -342,3 +342,44 @@ KB 대신 문단을 고르는 것이라 서로 다른 현상이다.
 | `2k` | `2r` 수준으로 KB 사용이 오르면 "다음 사실도 KB에 없겠지"라는 믿음이 원인 |
 | `2f` · `2a` | `2`와 비슷해야 한다(미리 넣기와 문구가 행동을 바꾸지 않았다는 확인) |
 | 3절 같은 문항끼리의 차이 | 세 행동 각각의 차이. 어느 조건이 "멈춤"을 줄이고 어느 조건이 "검색으로 이어감"을 줄이는지 본다 |
+
+### 통제 조건과 train만으로 만든 KB: `scripts/extend.sh` (프롬프트 v5.4)
+
+Job 하나로 두 가지를 덧붙인다. 끝난 에피소드는 건너뛰므로, 끊기면 같은 명령으로 다시 올리면 이어서 돈다.
+**다른 Job과 동시에 돌리지 않는다.**
+
+- **A. 원인 가르기 마무리:** 통제 조건 `0p`(KB 조회만 미리 넣고 검색은 안 넣음)를 네 모델 모두에, 원인 조건
+  `0f` `0h` `2f` `2k` `2a`를 아직 안 돌린 모델(Qwen3-14B)에 돌린다. 결과는 지금까지와 같은 `runs/<모델>-w18/pilot`.
+- **B. train만으로 만든 KB:** KB를 2Wiki train 문항의 근거 triple만으로 만든다(dev 사실 없음, 지운 것 없음).
+  dev 사슬 문항을 그 KB에 있는 것으로 나눠(`NP` 둘 다 있음 · `NA` 첫 고리만 없음 · `NN` 둘 다 없음) 구분마다
+  300문항씩, `NP`는 조건 `2`, `NA`·`NN`은 `2`와 `2r`로 돌린다. 뜻과 문항 기준은 README 3절.
+  데이터는 `data_wiki18_trainkb`에 한 번 만들어 두고(위키 덤프를 한 번 훑는다, 몇 분), 결과는 `runs/<모델>-w18/trainkb`.
+
+VESSL Job(A100 80GB 한 장, `kjs-storage` → `/root`, 같은 이미지, 시간 제한 12시간. 예상 6~7시간):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/extend.sh'
+```
+
+순서: train-only KB 데이터 → 검색 서버 → 주 모델(A, B. B에서 "어느 문단이 사실을 말하는가"를 판정해 문항 풀을 만든다)
+→ 다른 모델(A, B. 주 모델의 문항 풀과 판정을 그대로 쓴다) → 새 에피소드 의미 채점 → Search-R1 EM → 보고서 둘.
+한쪽만 돌리려면 `SKIP_CAUSE=1` 또는 `SKIP_TRAINKB=1`을 `bash scripts/extend.sh` 앞에 붙인다.
+보고서만 다시 볼 때(워크스페이스, CPU):
+
+```bash
+cd /root/kbgap && PY=/root/venv-cpu/bin/python; [ -x "$PY" ] || PY=python3
+$PY scripts/cause_report.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18
+$PY scripts/trainkb_report.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5-32b-instruct-w18 runs/phi-4-w18 --out runs/trainkb_summary.md
+```
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| `summary_cause.md` 4절: `0s` · `0p` · `0h` | `0p`가 `0s`와 비슷하고 `0h`만 낮으면, KB로 안 돌아가는 것은 미리 넣기 탓이 아니라 사이에 낀 문단 검색 탓이다. `0p`도 낮으면 미리 넣기 자체가 행동을 바꾼 것이라 `0h`·`2f` 해석을 약하게 해야 한다 |
+| `summary_trainkb.md` 1절: `NP` | 아무것도 안 지운 KB에서도 둘째 단계를 KB로 가는가(`0s`에 해당) |
+| 1절: `NA`의 `2` | 다리가 문단에 나온 뒤 KB로 돌아간 비율. 본 실험의 빈칸 A·C(4절에 나란히)와 비슷하면 "답안지에서 한 줄 지운 KB라서 생긴 현상"이 아니다 |
+| 1절: `NA`를 X 상태별로 | X가 KB에 아예 없을 때와 다른 사실은 있을 때의 차이 |
+| 1절·3절: `NN` | KB로 돌아가도 소용없는 문항. `2r`이 정답률을 깎지 않고 도구 호출만 조금 늘리면, "돌아가 보는 비용은 작다"는 근거가 된다 |
+| 3절: `NA`의 `2r − 2` | 지시 한 문장으로 KB 사용과 정답률이 얼마나 오르나 |
+
+D(다리)는 KB 이름이나 위키 문서 제목 어느 쪽으로 조회해도 센다(문단은 문서 제목을 쓰고, train만으로 만든 KB는 모든
+제목을 별칭으로 알지는 못한다). `summary_cause.md`는 KB 이름만 맞춰 보므로, 4절의 본 실험 숫자가 조금 높게 나올 수 있다.

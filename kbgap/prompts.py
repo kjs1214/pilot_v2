@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.3"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h (others unchanged)
+PROMPT_VERSION = "v5.4"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -88,6 +88,9 @@ RULES["0s"] = _SEARCH
 #   2f : first-hop gap; the conversation starts with the KB lookup that shows the gap, then the same
 #        search. 2f is condition 2 with its first steps fixed.
 #   2k : condition 2 + "the other facts you need are still in the KB": what the KB covers, no procedure
+#   0p : nothing missing; the conversation starts with the KB lookup of the first-hop subject (a hit) and
+#        nothing else. 0s with its first move fixed, and 0h without the search: it separates "the first
+#        moves were not the model's own" from "a passage search came in between".
 # The prefilled calls are ordinary tool calls in the transcript (same observations, counted in the
 # budget); only the first moves are not the model's choice. R+ only.
 CONDITIONS.update({
@@ -95,10 +98,12 @@ CONDITIONS.update({
     "0h": dict(search=True, add=None, gap=False, hint=False, full_kb=True,  prefill=("lookup", "search")),
     "2f": dict(search=True, add=None, gap=False, hint=False, full_kb=False, prefill=("lookup", "search")),
     "2k": dict(search=True, add=None, gap=False, hint=False, full_kb=False),
+    "0p": dict(search=True, add=None, gap=False, hint=False, full_kb=True,  prefill=("lookup",)),
 })
 RULES["0f"] = _SEARCH
 RULES["0h"] = _SEARCH
 RULES["2f"] = _SEARCH
+RULES["0p"] = _SEARCH
 RULES["2k"] = _SEARCH + (" If a fact you need is missing from the KB, the other facts you need are still "
                          "in the KB.")
 

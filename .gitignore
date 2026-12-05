@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .DS_Store
 data_wiki18/
+data_wiki18_trainkb/
