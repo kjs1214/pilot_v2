@@ -7,6 +7,8 @@ against. Use ONE judge for all models' runs so that scores are comparable.
 python scripts/rescore.py runs/a/pilot runs/b/pilot ... --model Qwen/Qwen3-32B --base-url http://localhost:8000/v1
 Writes <run_dir>/semantic.jsonl ({key, condition, sem, judged}); finished episodes are skipped.
 No judge call is made for "unknown" (not correct) or for an exact / same-entity match (correct).
+--out-name semantic_alt.jsonl: the same scoring by a second judge, kept in its own file
+(scripts/judge_agreement.py compares the two).
 """
 import argparse
 import json
@@ -29,6 +31,7 @@ def main():
     ap.add_argument("--api-key", default="EMPTY")
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--no-thinking", action="store_true")
+    ap.add_argument("--out-name", default="semantic.jsonl", help="file name inside each run dir")
     a = ap.parse_args()
     from kbgap.llm import ChatLLM
     llm = ChatLLM(a.model, a.base_url, a.api_key, max_tokens=64, no_thinking=a.no_thinking)
@@ -38,7 +41,7 @@ def main():
         if not os.path.exists(path):
             print(f"[rescore] skip {d}: no episodes", flush=True)
             continue
-        out_path = os.path.join(d, "semantic.jsonl")
+        out_path = os.path.join(d, a.out_name)
         done = {(r["key"], r["condition"]) for r in read_jsonl(out_path)} if os.path.exists(out_path) else set()
         todo = [e for e in read_jsonl(path) if (e["key"], e["condition"]) not in done]
         t0 = time.time()

@@ -17,6 +17,11 @@ Conditions (R+, first-hop gaps A and C; 0s, 0p, 0f and 0h have nothing missing a
   2a  gap, condition 2 in other words                 (wording control)
   2k  gap + "the other facts you need are still in the KB"   (what the KB covers, no procedure)
   2r  gap + "go back to the KB"                       (the procedure spelled out)
+  2s  gap + "stay with the passages"                  (the same kind of sentence as 2r, other target:
+      2r - 2s is what going to the KB adds over being told to take one more step; section 5)
+  2r2, 2k2  2r and 2k in other words                  (wording controls)
+  2n  gap, a rule without "KB first" and without "then the passages"   (section 6)
+  0n  nothing missing, the same neutral rule          (section 6)
 
 What the agent did after a passage showed the bridge (one of):
   KB              looked the bridge up in the KB        (restart: it first looked the first-hop subject up
@@ -49,13 +54,31 @@ CONDS = [
     ("2a", "gap, condition 2 in other words"),
     ("2k", "gap + \"the other facts are still in the KB\""),
     ("2r", "gap + \"go back to the KB\""),
+    ("2r2", "gap + \"go back to the KB\" in other words"),
+    ("2k2", "gap + \"the other facts are still in the KB\" in other words"),
+    ("2s", "gap + \"stay with the passages\""),
+    ("2n", "gap, neutral rule (no \"KB first\")"),
+    ("0n", "nothing missing, neutral rule"),
 ]
 PAIRS = [("0h", "2f", "same first moves: KB hit vs KB miss (gap A)"),
          ("0f", "2f", "bridge from a passage: KB not opened vs KB miss (gap A)"),
          ("2f", "2", "prefilled first moves vs own moves"),
          ("2a", "2", "other wording"),
          ("2k", "2", "\"the other facts are still in the KB\""),
-         ("2r", "2", "\"go back to the KB\"")]
+         ("2r", "2", "\"go back to the KB\""),
+         ("2r2", "2r", "\"go back to the KB\": other wording"),
+         ("2k2", "2k", "\"the other facts are still in the KB\": other wording"),
+         ("2s", "2", "\"stay with the passages\""),
+         ("2r", "2s", "target of the next step: KB vs passages"),
+         ("2n", "2", "neutral rule vs \"KB first\"")]
+# accuracy and cost on the same questions (section 5): every episode of both conditions
+ACC_PAIRS = [("2r", "2", "\"go back to the KB\""),
+             ("2s", "2", "\"stay with the passages\""),
+             ("2r", "2s", "target of the next step: KB vs passages"),
+             ("2r2", "2r", "\"go back to the KB\": other wording"),
+             ("2k", "2", "\"the other facts are still in the KB\""),
+             ("2k2", "2k", "\"the other facts are still in the KB\": other wording"),
+             ("2n", "2", "neutral rule vs \"KB first\"")]
 PATHS = ("kb", "search", "answer", "other")
 PREFILL_BASE = {"0f": 1, "0h": 2, "2f": 2}
 
@@ -116,6 +139,13 @@ def classify(e):
     return ("search" if searched else "answer"), False
 
 
+def first_move(e):
+    """The first tool the model called on its own (None if it answered without a tool)."""
+    pre = len(B.CONDITIONS[e["condition"]].get("prefill") or ())
+    acts = B.actions(e)[pre:]
+    return acts[0][0] if acts else None
+
+
 def pct(x):
     return "–" if x is None else f"{100 * x:.1f}"
 
@@ -144,6 +174,7 @@ def report(run_dir):
                 e["_path"], e["_restart"] = ("kb" if e["_lk"] else "none"), False
             else:
                 e["_path"], e["_restart"] = classify(e)
+            e["_free"], e["_first"] = classify(e)[0], first_move(e)
             e.pop("messages", None)
             eps[e["condition"]].append(e)
 
@@ -160,8 +191,8 @@ def report(run_dir):
     name = os.path.basename(run_dir.rstrip("/"))
     L = [f"# Cause experiment — {name}\n",
          "## 1. What the agent did after a passage showed the bridge (%)\n",
-         "Gaps A and C pooled; 0s, 0p, 0f and 0h once per question. 0s and 0p: share of episodes with a KB lookup "
-         "of the bridge (their bridge comes from the KB).\n",
+         "Gaps A and C pooled; 0s, 0p, 0f, 0h and 0n once per question. 0s and 0p: share of episodes with a KB "
+         "lookup of the bridge (their bridge comes from the KB). 0n: see section 6.\n",
          "| cond | what | n | bridge shown by a passage | KB: looked the bridge up | of which after "
          "re-looking up the subject | searched on | answered right away | other KB entity only | KB by gap A / C |",
          "|---|---|---|---|---|---|---|---|---|---|"]
@@ -236,6 +267,63 @@ def report(run_dir):
                 m, lo, hi = B.boot([float(by_q[c2][q]["_lk"]) - float(by_q[c1][q]["_lk"]) for q in qs])
                 L.append(f"| {c2} − {c1} | {what} | {len(qs)} | {100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}] |")
 
+    def delta(a, b, ks, f, scale=100.0, digits=1):
+        m, lo, hi = B.boot([f(a[k]) - f(b[k]) for k in ks])
+        return f"{scale * m:+.{digits}f} [{scale * lo:+.{digits}f}, {scale * hi:+.{digits}f}]"
+
+    def table_of(t):
+        return (lambda e: t.get((e["key"], e["condition"]))) if t else (lambda e: None)
+
+    rows = []
+    for c2, c1, what in ACC_PAIRS:
+        a, b = idx.get(c2, {}), idx.get(c1, {})
+        ks = sorted(set(a) & set(b))
+        if not ks:
+            continue
+        g_em, g_sem = table_of(em), table_of(sem)
+        has_em = em is not None and all(g_em(a[k]) is not None and g_em(b[k]) is not None for k in ks)
+        has_sem = sem is not None and all(g_sem(a[k]) is not None and g_sem(b[k]) is not None for k in ks)
+        rows.append(f"| {c2} − {c1} | {what} | {len(ks)} | {delta(a, b, ks, lambda e: float(e['_lk']))} | "
+                    f"{delta(a, b, ks, lambda e: float(B.lenient(e)))} | "
+                    f"{delta(a, b, ks, g_em) if has_em else '–'} | {delta(a, b, ks, g_sem) if has_sem else '–'} | "
+                    f"{delta(a, b, ks, lambda e: float(e['n_tool_calls']), 1.0, 2)} | "
+                    f"{delta(a, b, ks, lambda e: float(e['_own_search']), 1.0, 2)} |")
+    if rows:
+        L.append("\n## 5. Accuracy and cost on the same questions (pp or calls, 95% CI)\n")
+        L.append("Every question that has both conditions (gaps A and C). \"looked the bridge up\": a KB lookup of "
+                 "the bridge at any point. 2r − 2s: both sentences name a next step; only the target differs, so "
+                 "this is what going to the KB adds over being told to keep going.\n")
+        L.append("| contrast | what | n | Δ looked the bridge up | Δ lenient | Δ EM | Δ semantic | Δ tool calls | Δ searches |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
+        L += rows
+
+    if eps.get("0n") or eps.get("2n"):
+        L.append("\n## 6. A rule without \"KB first\" (%)\n")
+        L.append("0s / 2: \"Look up the KB first. If it lacks a fact you need, search the passages.\" "
+                 "0n / 2n: \"You can use the KB and the passages. ... when one source lacks a fact you need, use "
+                 "the other.\" The columns after \"a passage showed the bridge\" are shares of those episodes. "
+                 "In 0n nothing is missing, so an episode in which a passage shows the bridge is a detour that "
+                 "the model chose itself.\n")
+        L.append("| cond | n | first move a search | looked the bridge up in the KB | a passage showed the bridge | "
+                 "then: KB | then: searched on | then: answered right away | lenient | EM | semantic |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        for c in ("0s", "0n", "2", "2n"):
+            xs = eps.get(c, [])
+            if not xs:
+                continue
+            found = [e for e in xs if e["_free"] is not None]
+            n = Counter(e["_free"] for e in found)
+            share = [pct(n[k] / len(found)) if found else "–" for k in ("kb", "search", "answer")]
+            L.append(f"| {c} | {len(xs)} | {pct(mean(e['_first'] == 'search' for e in xs))} | "
+                     f"{pct(mean(e['_lk'] for e in xs))} | {pct(len(found) / len(xs))} | " + " | ".join(share) +
+                     f" | {pct(mean(map(B.lenient, xs)))} | {pct(score(xs, em))} | {pct(score(xs, sem))} |")
+        by_q = {c: {e["qid"]: e for e in eps.get(c, []) if e["variant"] == "A"} for c in ("0s", "0n")}
+        qs = sorted(set(by_q["0s"]) & set(by_q["0n"]))
+        if qs:
+            m, lo, hi = B.boot([float(by_q["0n"][q]["_lk"]) - float(by_q["0s"][q]["_lk"]) for q in qs])
+            L.append(f"\n0n − 0s, looked the bridge up in the KB (same questions, n={len(qs)}): "
+                     f"{100 * m:+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}] pp.")
+
     pre = [e for c in PREFILL_BASE for e in eps.get(c, [])]
     if pre:
         read = mean(e.get("prefill_calls", 0) > PREFILL_BASE[e["condition"]] for e in pre)
@@ -247,7 +335,10 @@ def report(run_dir):
              "the KB follows the \"KB first\" rule and says little about the miss. 2k near 2r: what the agent "
              "believes the KB covers matters. 2a and 2f near 2: wording and prefilled moves do not change "
              "the behaviour. Section 4: 0p near 0s with 0h far below 0p means the drop comes from the search in "
-             "between, not from the first moves being prefilled.")
+             "between, not from the first moves being prefilled. Section 5: 2r above 2s in accuracy means the KB "
+             "itself helps; 2r near 2s means the gain of 2r is mostly \"take one more step\" (then compare tool "
+             "calls). 2r2 near 2r and 2k2 near 2k: the two sentences do not depend on their wording. Section 6: "
+             "2n near 2 means the gap effect is not tied to the one-way wording of the base rule.")
     md = "\n".join(L) + "\n"
     with open(os.path.join(d, "summary_cause.md"), "w", encoding="utf-8") as f:
         f.write(md)

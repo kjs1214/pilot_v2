@@ -383,3 +383,25 @@ $PY scripts/trainkb_report.py runs/qwen3-32b-w18 runs/qwen3-14b-w18 runs/qwen2.5
 
 D(다리)는 KB 이름이나 위키 문서 제목 어느 쪽으로 조회해도 센다(문단은 문서 제목을 쓰고, train만으로 만든 KB는 모든
 제목을 별칭으로 알지는 못한다). `summary_cause.md`는 KB 이름만 맞춰 보므로, 4절의 본 실험 숫자가 조금 높게 나올 수 있다.
+
+### "돌아가라"의 통제: `scripts/control.sh` (프롬프트 v5.5)
+
+`extend.sh`를 조건만 바꿔 다시 부른다. 끝난 에피소드는 건너뛰므로 새 조건만 돈다. **다른 Job과 동시에 돌리지 않는다.**
+
+- **본 실험 문항(빈칸 A·C):** `2s`(문단에 머물러라) · `2r2` · `2k2`(다른 문구) · `2n`(순서 없는 중립 지시) · `0n`(중립 지시, 빈칸 없음).
+- **train만으로 만든 KB:** `NA`와 `NN`에 `2s`를 더한다(`2`, `2r`은 이미 있다).
+- **두 번째 판정 모델:** 모든 에피소드의 의미 채점을 phi-4로 한 번 더 한다(`ALT_JUDGE=`로 끄거나 바꾼다).
+
+VESSL Job(설정은 앞과 같다. 예상 6~6.5시간):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/control.sh'
+```
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| `summary_trainkb.md` 3절, `runs/trainkb_summary.md` 둘째 표: `2r − 2s` | `NA`에서 정답률이 높고 `NN`에서는 비슷하면 KB로 돌아가는 것 자체의 가치다. `NA`에서도 비슷하면 `2r`의 이득은 대부분 "한 걸음 더"이고, 그때는 도구 호출 수 차이를 본다 |
+| 같은 표: 바로 답한 비율 `2` / `2s` / `2r` | `2s`만으로 크게 줄면, 일찍 멈추는 것은 다음에 할 일을 몰라서다 |
+| `summary_cause.md` 5절 | 본 실험 문항에서 같은 비교(`2r − 2`, `2s − 2`, `2r − 2s`)와 문구 통제(`2r2 − 2r`, `2k2 − 2k`) |
+| `summary_cause.md` 6절: `0n` · `2n` | 중립 지시에서도 `2n`의 복귀율이 `2`처럼 낮으면, 현상은 "KB 먼저, 없으면 문단"이라는 한쪽 방향 문구 탓이 아니다. `0n`에서 검색부터 한 에피소드의 "그다음" 열은 미리 넣은 것 없는 우회다 |
+| `runs/judge_agreement.md` | 판정이 필요했던 답에서 두 판정 모델이 같은 판정을 낸 비율과 kappa |

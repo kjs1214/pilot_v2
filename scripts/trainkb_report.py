@@ -36,6 +36,7 @@ CAT_NAME = {"NP": "NP both facts in the KB", "NA": "NA first-hop fact missing", 
 X_NAME = {"absent": "X is not in the KB at all", "no_subject": "X is known only as an object",
           "other_facts": "X has other facts"}
 PATHS = ("kb", "search", "answer", "other")
+CONTRASTS = [("2r", "2"), ("2s", "2"), ("2r", "2s")]
 pct, mean = CR.pct, CR.mean
 
 
@@ -226,22 +227,32 @@ def report(run_dir, S, by_q, titles):
                      f"{pct(mean(e['_em'] for e in xs))} | {sem_cell(xs)} | {paths} |")
 
     rows = []
-    for c in cats:
-        a = {e["qid"]: e for e in by.get((c, "2r"), [])}
-        b = {e["qid"]: e for e in by.get((c, "2"), [])}
-        qs = sorted(set(a) & set(b))
-        if not qs:
-            continue
-        both_sem = all(a[q]["_sem"] is not None and b[q]["_sem"] is not None for q in qs)
-        rows.append(f"| {CAT_NAME[c]} | {len(qs)} | {ci([float(a[q]['_lookup']) - float(b[q]['_lookup']) for q in qs])} | "
-                    f"{ci([B.lenient(a[q]) - B.lenient(b[q]) for q in qs])} | "
-                    f"{ci([a[q]['_em'] - b[q]['_em'] for q in qs])} | "
-                    + (ci([a[q]['_sem'] - b[q]['_sem'] for q in qs]) if both_sem else "–") +
-                    f" | {ci([float(a[q]['n_tool_calls'] - b[q]['n_tool_calls']) for q in qs], 1.0, 2)} |")
+    for c2, c1 in CONTRASTS:
+        for c in cats:
+            a = {e["qid"]: e for e in by.get((c, c2), [])}
+            b = {e["qid"]: e for e in by.get((c, c1), [])}
+            qs = sorted(set(a) & set(b))
+            if not qs or a[qs[0]].get("fact_hop") != 1:
+                continue
+            both_sem = all(a[q]["_sem"] is not None and b[q]["_sem"] is not None for q in qs)
+            shown = [q for q in qs if a[q]["_path"] is not None and b[q]["_path"] is not None]
+            rows.append(f"| {c2} − {c1} | {CAT_NAME[c]} | {len(qs)} | "
+                        f"{ci([float(a[q]['_lookup']) - float(b[q]['_lookup']) for q in qs])} | "
+                        f"{ci([float(a[q]['_path'] == 'answer') - float(b[q]['_path'] == 'answer') for q in shown])} | "
+                        f"{ci([B.lenient(a[q]) - B.lenient(b[q]) for q in qs])} | "
+                        f"{ci([a[q]['_em'] - b[q]['_em'] for q in qs])} | "
+                        + (ci([a[q]['_sem'] - b[q]['_sem'] for q in qs]) if both_sem else "–") +
+                        f" | {ci([float(a[q]['n_tool_calls'] - b[q]['n_tool_calls']) for q in qs], 1.0, 2)} | "
+                        f"{ci([float(a[q]['_searches'] - b[q]['_searches']) for q in qs], 1.0, 2)} |")
     if rows:
-        L.append("\n## 3. \"Go back to the KB\" (2r − 2), same questions (pp or calls, 95% CI)\n")
-        L.append("| category | n | Δ looked D up in the KB | Δ lenient | Δ Search-R1 EM | Δ semantic | Δ tool calls |")
-        L.append("|---|---|---|---|---|---|---|")
+        L.append("\n## 3. One more sentence in the rule, same questions (pp or calls, 95% CI)\n")
+        L.append("2r: \"go back to the KB\". 2s: the same kind of sentence with the passages as the target (\"stay "
+                 "with the passages\"). 2r − 2s is what going to the KB adds over being told to take one more step: "
+                 "it should show in NA (the KB has the next fact) and not in NN (the KB has nothing). "
+                 "\"answered right away\": among questions where a passage showed D in both conditions.\n")
+        L.append("| contrast | category | n | Δ looked D up in the KB | Δ answered right away | Δ lenient | "
+                 "Δ Search-R1 EM | Δ semantic | Δ tool calls | Δ searches |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|")
         L += rows
 
     try:
@@ -302,7 +313,7 @@ def main():
     S, by_q = load_gold(a.flashrag)
     titles = {r["key"]: (r.get("title0"), r.get("title1"))
               for r in read_jsonl(os.path.join(a.ref_data_dir, "instances.jsonl"))}
-    pages, rows = [], []
+    pages, rows, rows2 = [], [], []
     for r in paths:
         md, by, name = report(r, S, by_q, titles)
         print(md)
@@ -319,6 +330,22 @@ def main():
                     f"{cell('NA', '2', em)} → {cell('NA', '2r', em)} | "
                     f"{cell('NN', '2', kb, shown)} → {cell('NN', '2r', kb, shown)} | "
                     f"{cell('NN', '2', em)} → {cell('NN', '2r', em)} |")
+        def dcell(c, c2, c1, f, scale=100.0, digits=1):
+            x = {e["qid"]: e for e in by.get((c, c2), [])}
+            y = {e["qid"]: e for e in by.get((c, c1), [])}
+            qs = sorted(set(x) & set(y))
+            if not qs or any(f(x[q]) is None or f(y[q]) is None for q in qs):
+                return "–"
+            return ci([f(x[q]) - f(y[q]) for q in qs], scale, digits)
+        ans = lambda e: float(e["_path"] == "answer")  # noqa: E731
+        semf = lambda e: e["_sem"]                     # noqa: E731
+        if by.get(("NA", "2s")) or by.get(("NN", "2s")):
+            rows2.append(f"| {name} | {cell('NA', '2', ans, shown)} / {cell('NA', '2s', ans, shown)} / "
+                         f"{cell('NA', '2r', ans, shown)} | {dcell('NA', '2r', '2s', semf)} | "
+                         f"{dcell('NN', '2r', '2s', semf)} | {dcell('NA', '2r', '2s', em)} | "
+                         f"{dcell('NN', '2r', '2s', em)} | "
+                         f"{dcell('NA', '2r', '2s', lambda e: float(e['n_tool_calls']), 1.0, 2)} | "
+                         f"{dcell('NN', '2r', '2s', lambda e: float(e['n_tool_calls']), 1.0, 2)} |")
     table = "\n".join([
         "# Train-only KB — across models (%)\n",
         "\"back to the KB\": looked the bridge D up in the KB after a passage showed it. a → b: cond 2 → cond 2r "
@@ -326,6 +353,14 @@ def main():
         "| model | NP: looked D up in the KB | NA: back to the KB | NA: Search-R1 EM | "
         "NN: back to the KB (finds nothing) | NN: Search-R1 EM |",
         "|---|---|---|---|---|---|"] + rows) + "\n"
+    if rows2:
+        table += "\n".join([
+            "\n## Go back to the KB (2r) vs stay with the passages (2s), same questions\n",
+            "Both sentences name a next step; only the target differs. NA: the KB has the next fact. NN: it has "
+            "nothing. Differences are 2r − 2s (pp or calls, 95% CI).\n",
+            "| model | NA answered right away: 2 / 2s / 2r | NA Δ semantic | NN Δ semantic | NA Δ Search-R1 EM | "
+            "NN Δ Search-R1 EM | NA Δ tool calls | NN Δ tool calls |",
+            "|---|---|---|---|---|---|---|---|"] + rows2) + "\n"
     print(table)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:

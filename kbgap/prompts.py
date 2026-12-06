@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.4"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p (others unchanged)
+PROMPT_VERSION = "v5.5"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -106,6 +106,33 @@ RULES["2f"] = _SEARCH
 RULES["0p"] = _SEARCH
 RULES["2k"] = _SEARCH + (" If a fact you need is missing from the KB, the other facts you need are still "
                          "in the KB.")
+
+# Is "go back to the KB" (2r) about the KB, or about taking one more step?  Is the gap effect tied to the
+# wording of the base rule, which sends the agent one way (KB first, then passages)?
+#   2s  : condition 2 + the same kind of sentence as 2r with the passages as the target: a next step is
+#         named, but it is not the KB. 2r - 2s is what going to the KB adds over "keep going".
+#   2r2 : 2r in other words        2k2 : 2k in other words      (wording controls for the two sentences)
+#   2n  : first-hop gap, a rule that names no order and no direction between the two sources
+#   0n  : nothing missing, the same neutral rule (what the agent does when it is free to start anywhere;
+#         episodes that start with a search are a detour without a gap and without prefilled moves)
+CONDITIONS.update({
+    "2s":  dict(search=True, add=None, gap=False, hint=False, full_kb=False),
+    "2r2": dict(search=True, add=None, gap=False, hint=False, full_kb=False),
+    "2k2": dict(search=True, add=None, gap=False, hint=False, full_kb=False),
+    "2n":  dict(search=True, add=None, gap=False, hint=False, full_kb=False),
+    "0n":  dict(search=True, add=None, gap=False, hint=False, full_kb=True),
+})
+RULES["2s"] = _SEARCH + (" After a passage gives you a missing fact, stay with the passages: search for the "
+                         "entity you just found and continue from the passages.")
+RULES["2r2"] = _SEARCH + (" Once a passage has filled in a fact the KB lacked, return to the KB with the entity "
+                          "that passage named and take the next step there.")
+RULES["2k2"] = _SEARCH + (" A missing fact does not mean the rest is missing: the KB still holds the other "
+                          "facts you need.")
+_NEUTRAL = ("You can use the KB and the passages. The KB may be incomplete; when one source lacks a fact you "
+            "need, use the other. If a search does not give you what you need, try different words or read a "
+            "passage in full; answer \"unknown\" only after you have tried.")
+RULES["2n"] = _NEUTRAL
+RULES["0n"] = _NEUTRAL
 
 FORMAT = (
     "Each turn, think briefly, then end your message with exactly one of these, "

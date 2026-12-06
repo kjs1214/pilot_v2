@@ -165,7 +165,8 @@ case "$PHASE" in
     think=(); if [ "$NO_THINKING" = "1" ]; then think=(--no-thinking); fi
     # shellcheck disable=SC2086
     "$PY" scripts/rescore.py ${RESCORE_DIRS:?set RESCORE_DIRS} --model "$SERVED_NAME" \
-        --base-url "http://localhost:$PORT/v1" --workers "$WORKERS" ${think[@]+"${think[@]}"}
+        --base-url "http://localhost:$PORT/v1" --workers "$WORKERS" ${think[@]+"${think[@]}"} \
+        ${RESCORE_OUT:+--out-name "$RESCORE_OUT"}
     ;;
   report)
     report

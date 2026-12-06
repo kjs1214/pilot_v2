@@ -53,6 +53,20 @@ KB에서 사실 하나(또는 관계 하나)를 지우고, 그 사실을 문단�
 셋으로 나눈다: **KB에서 다리를 조회** · **검색으로 이어감**(KB 대신 문단을 고름) · **바로 답함**(일찍 멈춤).
 4절은 통제(`0s` · `0p` · `0h`)를 같은 문항끼리 비교한다.
 
+**"KB로 돌아가라"의 통제** (`scripts/control.sh`, 프롬프트 v5.5): `2r`의 효과가 KB 덕인지, 한 걸음 더 가게 한 덕인지,
+그리고 기본 지시의 문구 탓은 아닌지를 가른다. 모두 조건 `2`와 같은 문항, 같은 KB이고 지시 한 문장만 다르다.
+
+| 조건 | 지시 | 보는 것 |
+|---|---|---|
+| `2s` | `2` + "빠진 사실을 문단에서 얻었으면 **문단에 머물러라**: 방금 찾은 엔티티를 검색해 문단에서 이어 가라" | `2r`과 모양이 같은 행동 지시이고 목적지만 다르다. `2r − 2s`가 KB로 가는 것 자체의 몫이다 |
+| `2r2` · `2k2` | `2r`, `2k`를 다른 문구로 | 두 문장의 효과가 문구에 달렸나 |
+| `2n` | "KB와 문단을 쓸 수 있다. 한쪽에 없으면 다른 쪽을 써라" (순서도 방향도 없는 지시) | 기본 지시("KB 먼저, 없으면 문단")가 한쪽 방향으로만 쓰여 있어서 안 돌아오는 것은 아닌가 |
+| `0n` | 같은 중립 지시, 온전한 KB | 빈칸이 없을 때 자유롭게 두면 무엇부터 쓰나. 검색부터 한 에피소드는 미리 넣은 것 없는 "빈칸 없는 우회"다 |
+
+train만으로 만든 KB에서는 `2s`를 `NA`(다음 사실이 KB에 있음)와 `NN`(없음)에 돌린다. `2r − 2s`가 `NA`에서만 나면
+KB로 돌아가는 것 자체의 가치다. 의미 채점은 두 번째 판정 모델(기본 phi-4)로 한 번 더 해서 일치율을 본다
+(`semantic_alt.jsonl`, `runs/judge_agreement.md`).
+
 **train만으로 만든 KB** (`scripts/extend.sh`): 위 실험의 KB는 dev 문항의 정답 근거(에 train의 근거를 더한 것)로 만들고 사실 하나를 지운 것이다.
 여기서는 KB를 2Wiki **train 문항의 근거 triple만으로** 만든다(이름 별칭도 train에서만). dev의 사실은 하나도 넣지 않고,
 아무것도 지우지 않는다. 문항은 지금까지와 같은 dev 사슬 문항이고, 그 KB에 원래 무엇이 들어 있느냐로 나눈다.
@@ -111,6 +125,7 @@ bash scripts/add_2r.sh       # 2r 추가
 bash scripts/final.sh        # 최종: s0v, 0s, 다른 모델의 R-, 전 조건 잡음 바닥, 의미 채점, 종합 요약
 bash scripts/cause.sh        # 원인 가르기: 0f 0h 2f 2k 2a (같은 문항) → summary_cause.md
 bash scripts/extend.sh       # 통제 0p + 안 돌린 모델의 원인 조건, train만으로 만든 KB → summary_trainkb.md
+bash scripts/control.sh      # "돌아가라"의 통제: 2s 2r2 2k2 2n 0n, train-only KB의 2s, 두 번째 판정 모델
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.
@@ -136,6 +151,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `runs/<모델>-w18/pilot/summary_rq.md` | 모델별 RQ1·RQ2 전체 표 |
 | `runs/<모델>-w18/pilot/summary_rq_checks.md` | 검색 횟수별 정답률, 찾기 대 쓰기, 다리 뒤 경로, 빈칸 유무에 따른 KB 사용 |
 | `runs/<모델>-w18/pilot/summary_cause.md` | 원인 가르기: 조건별(`0s` `0p` `0f` `0h` `2f` `2` `2a` `2k` `2r`)로 다리가 문단에 나온 뒤의 행동(KB · 검색으로 이어감 · 바로 답함), 정답률, 같은 문항끼리의 차이, 4절은 미리 넣기 통제 |
+| `runs/judge_agreement.md` | 두 판정 모델의 일치율(판정이 필요했던 답만), 모델별과 전체 |
 | `runs/trainkb_summary.md` | **train만으로 만든 KB, 모델을 한 장에.** `NP`의 KB 사용, `NA`·`NN`에서 다리가 문단에 나온 뒤 KB로 돌아간 비율과 EM(`2` → `2r`) |
 | `runs/<모델>-w18/trainkb/summary_trainkb.md` | 모델별: 0 문항 선택 · 1 행동(KB · 검색으로 이어감 · 바로 답함, X가 KB에 있는 정도별) · 2 정답률 · 3 `2r − 2` · 4 본 실험(지운 빈칸)과 나란히 |
 | `runs/<모델>-w18/pilot/episodes.jsonl` | 에피소드마다 대화 기록 전체 (`scripts/show.py`로 본다) |
@@ -164,7 +180,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `scripts/run_pilot.py` | 문항 선택과 에피소드 실행 |
 | `scripts/prepare_trainkb.py` · `run_trainkb.py` | train만으로 만든 KB: 데이터 준비, 문항 선택과 에피소드 실행 |
 | `scripts/behavior.py` · `rq_checks.py` · `final_report.py` · `cause_report.py` · `trainkb_report.py` | 요약 표 |
-| `scripts/rescore.py` | 의미 채점 |
-| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` | 실행 배치 |
+| `scripts/rescore.py` · `judge_agreement.py` | 의미 채점, 두 판정 모델의 일치율 |
+| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` · `control.sh` | 실행 배치 |
 
 이전 실험(2Wiki 문단 + BM25 환경의 조건 사다리, 두 단계 설계)과 세부 절차는 `RUNBOOK.md`에 있다.

@@ -20,6 +20,9 @@
 #   5  Search-R1 EM of every model's main run
 #   6  reports
 # SKIP_CAUSE=1 / SKIP_TRAINKB=1 leave one of the two out.
+# TRAINKB_CONDS="NP:2;NA:2,2r,2s;NN:2,2r,2s" changes the conditions of B (see scripts/control.sh).
+# ALT_JUDGE=<model> scores the same episodes a second time with another judge (semantic_alt.jsonl) and
+# prints how often the two judges agree (runs/judge_agreement.md).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source scripts/env.sh
@@ -93,6 +96,9 @@ done
 if [ -z "${NO_RESCORE:-}" ] && [ -n "$DIRS" ]; then
   stage "4 semantic scores (judge: $MAIN_MODEL)" run "$MAIN_MODEL" rescore RESCORE_DIRS="${DIRS# }"
 fi
+if [ -n "${ALT_JUDGE:-}" ] && [ -n "$DIRS" ]; then
+  stage "4b second judge ($ALT_JUDGE)" run "$ALT_JUDGE" rescore RESCORE_DIRS="${DIRS# }" RESCORE_OUT=semantic_alt.jsonl
+fi
 ALL_RUNS=""          # the cross-model Search-R1 page covers every model that has a main run
 for d in "$RUNS_DIR"/*-w18; do [ -s "$d/pilot/episodes.jsonl" ] && ALL_RUNS="$ALL_RUNS $d"; done
 # shellcheck disable=SC2086
@@ -107,6 +113,11 @@ if have_tk; then
   echo; echo "################ [extend] TRAIN-ONLY KB REPORT"
   # shellcheck disable=SC2086
   "$PY" scripts/trainkb_report.py $RUN_DIRS --ref-data-dir "$W18_DATA" --out "$RUNS_DIR/trainkb_summary.md" || echo "[extend] trainkb_report.py failed"
+fi
+if [ -n "${ALT_JUDGE:-}" ] && [ -n "$DIRS" ]; then
+  echo; echo "################ [extend] JUDGE AGREEMENT"
+  # shellcheck disable=SC2086
+  "$PY" scripts/judge_agreement.py $DIRS --out "$RUNS_DIR/judge_agreement.md" || echo "[extend] judge_agreement.py failed"
 fi
 echo; echo "################ [extend] STAGES"
 printf '%s\n' "${RESULTS[@]}"
