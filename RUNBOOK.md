@@ -469,3 +469,46 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `summary_trainkb.md` 3절 끝의 `Note check` | `2rt`: 문장이 다리가 처음 나온 결과에 붙었는지. `2ra`: 모든 검색·정독 결과에 붙었는지 |
 
 train-only KB에서 `2rt`는 다리를 KB 이름이나 위키백과 문서 제목으로 알아본다(그 보고서가 다리를 찾는 방식과 같다).
+
+### 모델 안의 값 읽기와 밀기: `scripts/inside.sh` (v5.8, 지시문은 그대로)
+
+끝난 대화(빈칸 A)를 다시 읽혀 숨은 상태를 꺼내고, 방향 하나를 더해 다음 걸음이 바뀌는지 본다. 새 프롬프트는 없다.
+모델은 vLLM이 아니라 transformers로 직접 올린다(끝의 의미 채점만 vLLM). `cause.sh`·`detour.sh`의 조건이 끝나 있어야 한다.
+**다른 Job과 동시에 돌리지 않는다.** 끝난 단계는 파일로 남아 건너뛰므로, 중간에 끊기면 같은 명령으로 이어서 돈다.
+
+- **A (모델마다, 단계 1~4):** 상태 꺼내기 → 방향 만들기 → 층과 크기 고르기(절반 S) → 고른 밀기 확인(절반 T).
+- **B (단계 5):** 고르기에서 KB 조회가 20%p 이상 늘어난 모델만, 대화 전체를 밀기와 함께 돌린다(`2h`, `2vt`, `2va`). 검색 서버가 이때 뜬다.
+- **C:** 새 대화의 의미 채점(주 모델, vLLM), 보고서.
+- **순서:** `INSIDE_MODELS`(기본 Qwen3-14B, phi-4, Qwen3-32B)의 A → 그 모델들의 B → 시간이 남으면 `INSIDE_LATER`(기본 Qwen2.5-32B)의 A, B.
+- **시간:** 시작한 지 `INSIDE_BUDGET_H`(기본 10.5)시간 안에 끝나지 않을 단계는 시작하지 않는다(Job 한도 12시간, 나머지는 C의 몫).
+  그런 단계는 끝의 목록에 `PARTIAL`로 찍힌다. 같은 명령으로 다시 올리면 남은 것만 돈다.
+
+VESSL Job(설정은 앞과 같다. 세 모델 기준 8시간 안팎으로 예상하지만 처음 도는 종류라 어긋날 수 있다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/inside.sh'
+```
+
+로그는 `[inside]`로 시작하는 줄만 따라가면 된다(전체는 `logs/inside_full.log`). 맨 끝에 모델을 나란히 놓은 표
+(`runs/inside_summary.md`)가 찍히고, 그 앞에 같은 순간에서 밀기 전·후 답변이 모델마다 몇 개 찍힌다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| Checks의 "run here without a push = the saved run's next move" | 여기서 다시 돌린 다음 걸음이 저장된 것(vLLM)과 같은 비율. 낮으면(대략 85% 아래) 프롬프트 복원이나 실행 방식이 어긋난 것이니 아래 표를 믿기 전에 원인부터 본다 |
+| 1절 AUC | 다리가 나온 순간, 다음 걸음이 KB 조회인지가 글로 나오기 전 상태에서 갈리는 정도. 0.5는 전혀, 1은 완전히. 프롬프트 길이만으로 낸 AUC보다 뚜렷이 높아야 한다 |
+| 2절 `0p`, `0e`의 position | 0은 "끝까지 다리를 KB에서 찾지 않는 순간"의 평균, 1은 "KB 조회 직전"의 평균(둘 다 절반 S, 조건 `2`). `0e`가 `0p`보다 크게 낮으면 빈 검색 하나가 안쪽 상태를 옮긴 것이다. 칸 끝의 AUC(그 상태 안에서 첫 걸음을 가르는 정도)가 낮으면 그 상태에서는 이 방향이 뜻이 없다 |
+| 2b절 | 문장별 position. 행동을 바꾼 `2rt`는 크게, 못 바꾼 `2kt`는 작게 옮겨야 앞뒤가 맞는다 |
+| 3절 | 층·크기별 KB 조회 비율(절반 S). 크기는 그 층 상태 크기에 대한 비율이고, 작은 것부터 해 보다가 답의 절반 이상이 깨지면 그 층은 거기서 멈춘다. `all four at once`는 네 층에 한꺼번에 민 것. `*`는 답 형식이 90% 아래로 깨진 설정이다 |
+| 4절 push / opposite / random / shuffled | 밀기만 오르고, 반대로 밀면 내려가고, 무작위·섞은 방향은 안 밀기와 비슷해야 "그 방향"의 효과다 |
+| 5절 빈칸 직후 | 밀어도 검색 비율이 유지되면 필요한 때만 듣는 밀기이고, KB 조회로 바뀌면 아무 때나 KB로 보내는 무딘 밀기다 |
+| 6절 `2h` | 저장된 조건 `2`와 비슷해야 한다(같은 대화를 다른 실행기로 돌린 것). `2vt`, `2va`는 `2h`와 견주고, `2rt`, `2ra`(문장)와 나란히 본다 |
+
+설정을 바꿀 때: `INSIDE_MODELS="Qwen/Qwen3-14B"`(모델 고르기), `INSIDE_LATER=""`(나중 묶음 없애기),
+`INSIDE_ARGS="--n-sweep 40"`(`scripts/inside.py`에 그대로 넘어간다), `NO_RESCORE=1`(의미 채점 생략).
+파일은 `runs/<모델>-w18/inside/`에 쌓인다: `points.jsonl`(순간 목록), `directions.npz`·`proj.npz`(방향, 방향 위의 위치),
+`states.npy`(밀기를 시도한 층의 상태), `gen.jsonl`(설정별 다음 걸음), `selected.json`(고른 설정과 고르기 표),
+`episodes.jsonl`(밀기와 함께 돌린 대화), `summary_inside.md`.
+저장된 대화가 바뀌어 순간 목록이 달라지면 앞의 파일은 `*.old-<시각>`으로 옮기고 처음부터 다시 만든다.
+
+CPU에서 흐름만 점검할 때는 `MOCK_LLM=1 MOCK_POLICY=lazy`로 가짜 실행 결과를 만든 뒤 `MOCK_LLM=1 bash scripts/inside.sh`를
+돌린다(`scripts/inside_fake.py`의 가짜 모델. 숫자에 뜻은 없다).

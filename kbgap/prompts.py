@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.7"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged)
+PROMPT_VERSION = "v5.8"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),

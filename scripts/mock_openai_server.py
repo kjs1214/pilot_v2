@@ -3,6 +3,8 @@
 Lets the whole flow (server start, HTTP client, filters, episodes, analysis) run on a CPU:
     MOCK_LLM=1 bash scripts/run_all.sh dev
 Never use its numbers as results: it reads the gold chain.
+MOCK_POLICY=lazy: a gold policy that does not always go back to the KB (scripts/inside_fake.py), so that
+the mock runs have next moves of both kinds for scripts/inside.sh.
 """
 import argparse
 import json
@@ -41,6 +43,9 @@ def main():
     a = ap.parse_args()
     by_question, by_probe = build(a.data_dir)
     oracle = OracleLLM()
+    if os.environ.get("MOCK_POLICY") == "lazy":        # for scripts/inside.sh: next moves of both kinds
+        from inside_fake import LazyOracle
+        oracle = LazyOracle()
 
     def reply(messages):
         if messages and messages[0]["content"] in (JUDGE_SYSTEM, REL_SYSTEM):
