@@ -14,7 +14,7 @@ from collections import Counter
 from .errors import ContextOverflow
 from .kb import EmptyView, KnowledgeBase, fmt
 from .judge import entails, same_relation, supports
-from .prompts import CONDITIONS, PROMPT_VERSION, answer_prompt, augment_prompt, system_prompt, tools_for
+from .prompts import CONDITIONS, NOTES, PROMPT_VERSION, answer_prompt, augment_prompt, system_prompt, tools_for
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
                    strip_paren)
@@ -294,6 +294,9 @@ class Episode:
         self.repeats = 0                 # identical search or read issued again
         self.judge_calls = 0             # entailment checks for verified writes (not agent tool calls)
         self.n_prefill = 0               # tool calls written into the transcript before the first turn
+        self.note = c.get("note")        # 2xt / 2kt / 2rt: a sentence given once, when a passage shows the bridge
+        self.note_at = None              # index of the tool call whose result carried the note
+        self.bridge_key = re.sub(r"\s*\(.*?\)\s*$", "", norm(inst.gold_fill)).strip()
         self.naive_rank = naive_rank(search, inst, self.blocked)
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
         other = inst.t2[2] if inst.fact_hop == 1 else inst.t1[2]      # value of the other chain fact
@@ -355,7 +358,16 @@ class Episode:
             blocks.append(f"[P{h['id']}] {shown}")
         return "\n\n".join(blocks)
 
-    # -- prefilled first moves (conditions 0f, 0h, 2f, 0p)
+    # -- prefilled first moves (conditions 0f, 0h, 2f, 0p, 0e, 0o, 2o)
+    def _prefill_search_nobridge(self, query: str) -> str:
+        """The top-k for the query among passages that do not mention the bridge anywhere (not even past
+        the cut), so the agent searches but no passage gives it the bridge (condition 0e)."""
+        self.queries.add(norm(query))
+        hits = self.search_engine.search(query, k=self.topk + 40, exclude=self.blocked | self.source)
+        forms = set(self.fill_forms) | ({self.bridge_key} if self.bridge_key else set())
+        hits = [h for h in hits if not any(f in norm(doc_string(h)) for f in forms)][:self.topk]
+        return self._show_hits(hits) if hits else "No passages found."
+
     def _prefill_search(self, query: str) -> str:
         """The real top-k for the query; if none of them is a passage judged to state the first-hop
         fact, the first such passage takes the last slot, so the bridge comes from a passage."""
@@ -370,8 +382,9 @@ class Episode:
 
     def _prefill(self, messages: list) -> int:
         """Write the condition's first tool calls and their observations into the transcript, as if
-        the agent had made them: a KB lookup of the first-hop subject (0h, 2f, 0p) and a search for the
-        first-hop fact (0f, 0h, 2f). If the bridge is cut off in the search results, the passage that
+        the agent had made them, in the order the condition gives: a KB lookup of the first-hop subject
+        (0h, 2f, 0p, 0e, 0o, 2o), a search for the first-hop fact that shows the bridge (0f, 0h, 2f, 0o,
+        2o) or one that does not (0e). If the bridge is cut off in the search results, the passage that
         states it is read in full. Returns the number of tool calls (they count against the budget)."""
         inst = self.inst
         subject = strip_paren(inst.gap_title or inst.gap_subject)
@@ -395,8 +408,25 @@ class Episode:
                     self._write_prefilled(messages, "I will read this passage in full.", "read", args,
                                           self.run_tool("read", args))
                     out += 1
+            elif step == "search_nobridge":
+                args = {"query": f"{subject} {inst.gap_relation}"}
+                self._write_prefilled(messages, f"I will search the passages for the {inst.gap_relation} of "
+                                      f"{subject}.", "search", args, self._prefill_search_nobridge(args["query"]))
+                out += 1
+            else:
+                raise ValueError(f"unknown prefilled step {step!r}")
         self.n_prefill = out
         return out
+
+    def _with_note(self, name: str, obs: str, index: int) -> str:
+        """2xt / 2kt / 2rt: the condition's sentence is appended, once, to the first search or read result
+        that shows the bridge (the name itself, as the reports match it). index: position of this tool
+        call among all tool calls of the episode."""
+        if (not self.note or self.note_at is not None or name not in ("search", "read")
+                or not self.bridge_key or self.bridge_key not in norm(obs)):
+            return obs
+        self.note_at = index
+        return obs + "\n\nNote: " + NOTES[self.note]
 
     def _write_prefilled(self, messages, thought, name, args, obs):
         action = json.dumps({"tool": name, "args": args}, ensure_ascii=False)
@@ -479,7 +509,8 @@ class Episode:
         gap_events: list[tuple] = []      # (statements in this turn, tool called in this turn)
         fmt_errors, consecutive_fmt, lenient = 0, 0, 0
         prediction, finish = "unknown", "budget"
-        n_tool = self._prefill(messages)          # 0 unless the condition fixes the first moves (0f, 0h, 2f, 0p)
+        n_tool = self._prefill(messages)          # 0 unless the condition fixes the first moves (0f, 0h, 2f, 0p, ...)
+        n_act = n_tool                            # tool calls in the transcript so far (free writes included)
         while True:
             try:
                 out = self.llm.chat(messages, meta=self.meta)
@@ -531,6 +562,8 @@ class Episode:
                 n_tool += 1
             self.calls[name or "invalid"] += 1
             obs = self.run_tool(name, args) if name else "Error: could not parse the action JSON."
+            obs = self._with_note(name, obs, n_act)
+            n_act += 1
             messages.append({"role": "user", "content": "Observation:\n" + obs})
         return self.record(prediction, finish, n_tool, fmt_errors, missing_stmts,
                            messages if save_messages else None, gap_events, lenient)
@@ -599,6 +632,7 @@ class Episode:
             # same entity under its other name (page title vs KB label) also counts as correct
             "alias": float(bool(pred) and inst.answer in self.kb.resolve(pred)),
             "finish": finish, "n_tool_calls": n_tool, "calls": dict(self.calls), "prefill_calls": self.n_prefill,
+            "note": self.note, "note_at": self.note_at,
             "format_errors": fmt_errors,
             "gap": [inst.gap_subject, inst.gap_relation], "gold_fill": inst.gold_fill,
             "fact_hop": inst.fact_hop, "subj_freq": inst.subj_freq, "fill_freq": inst.fill_freq,

@@ -12,6 +12,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from kbgap.pipeline import read_jsonl  # noqa: E402
 
 
+def clip(text: str, n: int) -> str:
+    """The first n characters; a "Note: ..." that an observation ends with is kept when the cut would drop it."""
+    i = text.rfind("\n\nNote: ")
+    return text[:n] + (" [...]" + text[i:] if i >= n else "")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dir")
@@ -56,7 +62,7 @@ def main():
         if e.get("messages"):
             print("======== stage 1: augment" if e.get("two_phase") else "", end="\n" if e.get("two_phase") else "")
         for m in (e.get("messages") or [])[1:]:
-            print(f"--- {m['role']}\n{m['content'][:a.chars]}")
+            print(f"--- {m['role']}\n{clip(m['content'], a.chars)}")
         if e.get("answer_messages"):
             print("======== stage 2: answer from the KB only")
             for m in e["answer_messages"][1:]:

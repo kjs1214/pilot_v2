@@ -21,6 +21,8 @@
 #   6  reports
 # SKIP_CAUSE=1 / SKIP_TRAINKB=1 leave one of the two out.
 # TRAINKB_CONDS="NP:2;NA:2,2r,2s;NN:2,2r,2s" changes the conditions of B (see scripts/control.sh).
+# CAUSE_VARIANTS=A runs the conditions of A on gap A only (see scripts/detour.sh).
+# SHOW_CONDS=0e,2kt prints one conversation of the main model for each of these conditions before the reports.
 # ALT_JUDGE=<model> scores the same episodes a second time with another judge (semantic_alt.jsonl) and
 # prints how often the two judges agree (runs/judge_agreement.md).
 set -uo pipefail
@@ -37,6 +39,7 @@ BASE_DATA=${BASE_DATA:-$KBGAP_ROOT/data}
 TK_DATA=${TK_DATA:-$KBGAP_ROOT/data_wiki18_trainkb}
 N_CAND=${N_CAND:-1500}
 CAUSE_CONDS=${CAUSE_CONDS:-0f,0h,2f,2k,2a,0p}
+CAUSE_VARIANTS=${CAUSE_VARIANTS:-A,C}
 export TOPK=${RQ_TOPK:-3} FREE_WRITES=1 JUDGE_CANDIDATES=${RQ_JUDGE_CANDIDATES:-6}
 RESULTS=()
 # shellcheck disable=SC1091
@@ -65,7 +68,7 @@ if [ "${RESULTS[-1]%% *}" = "FAILED" ]; then echo "[extend] the retriever did no
 
 TAGS=("$MAIN_TAG")
 if [ -z "${SKIP_CAUSE:-}" ]; then
-  stage "2 $MAIN_TAG: $CAUSE_CONDS (R+, gaps A C)" run "$MAIN_MODEL" pilot CONDITIONS="$CAUSE_CONDS" VARIANTS="A,C"
+  stage "2 $MAIN_TAG: $CAUSE_CONDS (R+, gaps $CAUSE_VARIANTS)" run "$MAIN_MODEL" pilot CONDITIONS="$CAUSE_CONDS" VARIANTS="$CAUSE_VARIANTS"
 fi
 if have_tk; then
   stage "2 $MAIN_TAG: train-only KB" run "$MAIN_MODEL" trainkb DATA_DIR="$TK_DATA" REF_DATA="$W18_DATA"
@@ -75,7 +78,7 @@ for m in $OTHER_MODELS; do
   [ -s "$RUNS_DIR/$t/pilot/selection.jsonl" ] || { echo "[extend] skip $t: no finished run"; continue; }
   TAGS+=("$t")
   if [ -z "${SKIP_CAUSE:-}" ]; then
-    stage "3 $t: $CAUSE_CONDS (R+, gaps A C)" run "$m" pilot CONDITIONS="$CAUSE_CONDS" VARIANTS="A,C" POOL_FROM="$POOL"
+    stage "3 $t: $CAUSE_CONDS (R+, gaps $CAUSE_VARIANTS)" run "$m" pilot CONDITIONS="$CAUSE_CONDS" VARIANTS="$CAUSE_VARIANTS" POOL_FROM="$POOL"
   fi
   if have_tk; then
     # every model uses the main model's verdicts on which passages state the chain facts (one judge)
@@ -104,10 +107,16 @@ for d in "$RUNS_DIR"/*-w18; do [ -s "$d/pilot/episodes.jsonl" ] && ALL_RUNS="$AL
 # shellcheck disable=SC2086
 stage "5 Search-R1 EM" "$PY" scripts/score_searchr1.py $ALL_RUNS --out "$RUNS_DIR/searchr1_em.md"
 
+if [ -n "${SHOW_CONDS:-}" ] && [ -z "${SKIP_CAUSE:-}" ]; then
+  echo; echo "################ [extend] ONE CONVERSATION PER CONDITION ($MAIN_TAG: $SHOW_CONDS)"
+  for c in ${SHOW_CONDS//,/ }; do
+    "$PY" scripts/show.py "$RUNS_DIR/$MAIN_TAG/pilot" --condition "$c" --limit 1 --chars "${SHOW_CHARS:-500}" || true
+  done
+fi
 if [ -z "${SKIP_CAUSE:-}" ]; then
   echo; echo "################ [extend] CAUSE REPORT"
   # shellcheck disable=SC2086
-  "$PY" scripts/cause_report.py $RUN_DIRS || echo "[extend] cause_report.py failed"
+  "$PY" scripts/cause_report.py $RUN_DIRS --out "$RUNS_DIR/cause_summary.md" || echo "[extend] cause_report.py failed"
 fi
 if have_tk; then
   echo; echo "################ [extend] TRAIN-ONLY KB REPORT"
@@ -121,4 +130,4 @@ if [ -n "${ALT_JUDGE:-}" ] && [ -n "$DIRS" ]; then
 fi
 echo; echo "################ [extend] STAGES"
 printf '%s\n' "${RESULTS[@]}"
-echo "[extend] done. log: $EXT_LOG   per model: runs/<model>-w18/pilot/summary_cause.md, runs/<model>-w18/trainkb/summary_trainkb.md   across models: $RUNS_DIR/trainkb_summary.md"
+echo "[extend] done. log: $EXT_LOG   per model: runs/<model>-w18/pilot/summary_cause.md, runs/<model>-w18/trainkb/summary_trainkb.md   across models: $RUNS_DIR/cause_summary.md, $RUNS_DIR/trainkb_summary.md"

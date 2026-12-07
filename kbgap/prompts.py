@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.5"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n (others unchanged)
+PROMPT_VERSION = "v5.6"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -133,6 +133,39 @@ _NEUTRAL = ("You can use the KB and the passages. The KB may be incomplete; when
             "passage in full; answer \"unknown\" only after you have tried.")
 RULES["2n"] = _NEUTRAL
 RULES["0n"] = _NEUTRAL
+
+# What in the passage detour keeps the agent from the KB?  (scripts/detour.sh; first-hop subject X, bridge D)
+# Prefilled two-move states, each one change away from an earlier condition:
+#   0e : nothing missing; the KB lookup of X (a hit), then a search for the same fact whose results do
+#        not mention D. 0h with a search that shows nothing: the bridge is known from the KB alone.
+#   0o : nothing missing; the two moves of 0h in the other order: the search that shows D, then the KB hit.
+#   2o : first-hop gap; the two moves of 2f in the other order: the search that shows D, then the KB
+#        lookup that shows the gap.
+#   the tool used last   : the KB in 0p 0o 2o          a search in 0h 0e 2f 0f
+#   the bridge came from : the KB only in 0p 0e        a passage only in 2f 2o 0f        both in 0h 0o
+# Notes at the moment (first-hop gap, the agent's own moves, the rule of condition 2): one sentence is
+# appended once, as "Note: ...", to the first search or read result that shows the bridge.
+#   2xt : "A passage above gives you a missing fact."   (the moment alone: no information, no next step)
+#   2kt : the sentence of 2k (what the KB covers)        2rt : the sentence of 2r (the next step)
+# 2k and 2r carry the same sentences in the rules, so 2kt - 2k and 2rt - 2r are "where the sentence is"
+# and 2kt - 2xt, 2rt - 2xt are "what the sentence says". Up to the note the conversation is that of
+# condition 2.
+COVER_SENTENCE = "If a fact you need is missing from the KB, the other facts you need are still in the KB."
+BACK_SENTENCE = ("After a passage gives you a missing fact, go back to the KB: look up the entity you just "
+                 "found and continue from the KB.")
+FOUND_SENTENCE = "A passage above gives you a missing fact."
+NOTES = {"found": FOUND_SENTENCE, "cover": COVER_SENTENCE, "back": BACK_SENTENCE}
+assert RULES["2k"] == _SEARCH + " " + COVER_SENTENCE and RULES["2r"] == _SEARCH + " " + BACK_SENTENCE
+CONDITIONS.update({
+    "0e":  dict(search=True, add=None, gap=False, hint=False, full_kb=True,  prefill=("lookup", "search_nobridge")),
+    "0o":  dict(search=True, add=None, gap=False, hint=False, full_kb=True,  prefill=("search", "lookup")),
+    "2o":  dict(search=True, add=None, gap=False, hint=False, full_kb=False, prefill=("search", "lookup")),
+    "2xt": dict(search=True, add=None, gap=False, hint=False, full_kb=False, note="found"),
+    "2kt": dict(search=True, add=None, gap=False, hint=False, full_kb=False, note="cover"),
+    "2rt": dict(search=True, add=None, gap=False, hint=False, full_kb=False, note="back"),
+})
+for _c in ("0e", "0o", "2o", "2xt", "2kt", "2rt"):
+    RULES[_c] = _SEARCH
 
 FORMAT = (
     "Each turn, think briefly, then end your message with exactly one of these, "
