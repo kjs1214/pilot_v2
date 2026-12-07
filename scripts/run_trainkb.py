@@ -170,8 +170,10 @@ def stage2(ws, ref_kb, llm, side, args, selected):
         gap, other = ("hop2", "hop1") if inst.fact_hop == 2 else ("hop1", "hop2")
         # "saw the source" counts only passages judged to state the fact
         inst = dataclasses.replace(inst, source_docs=list(st[gap]))
+        # the bridge counts as shown under its page title too (trainkb_report.py matches it the same way)
         ep = Episode(llm, ws.kb, ws.search, inst, c, args.max_tool_calls, meta={"inst": inst, "condition": c},
-                     topk=args.topk, free_writes=args.free_writes, aux_source=tuple(st[other]))
+                     topk=args.topk, free_writes=args.free_writes, aux_source=tuple(st[other]),
+                     bridge_names=(inst.title1,) if inst.fact_hop == 1 else ())
         r = ep.run(save_messages=args.save_messages)
         # the lenient score accepts the answer under its other name; the train-only KB knows fewer names
         # than the reference KB, so the reference KB is asked too (scoring only)

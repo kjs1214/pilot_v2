@@ -28,6 +28,8 @@ What in the detour? (section 7, gap A)
   2o  gap, the two moves of 2f in the other order: the search that shows the bridge, then the KB miss
   2xt / 2kt / 2rt  condition 2 with one sentence appended, once, to the first search or read result that
       shows the bridge: "A passage above gives you a missing fact." / the sentence of 2k / the sentence of 2r
+  2ka / 2ra  condition 2 with the sentence of 2k / 2r appended to every search and read result (the run
+      does not have to know which result shows the bridge)
 Section 8 (no new episodes): detours the agent chose itself next to the prefilled ones, in the same state.
 
 What the agent did after a passage showed the bridge (one of):
@@ -72,6 +74,8 @@ CONDS = [
     ("2xt", "gap + note at the moment: \"a passage above gives you a missing fact\""),
     ("2kt", "gap + note at the moment: \"the other facts are still in the KB\""),
     ("2rt", "gap + note at the moment: \"go back to the KB\""),
+    ("2ka", "gap + note on every search result: \"the other facts are still in the KB\""),
+    ("2ra", "gap + note on every search result: \"go back to the KB\""),
 ]
 PAIRS = [("0h", "2f", "same first moves: KB hit vs KB miss (gap A)"),
          ("0f", "2f", "bridge from a passage: KB not opened vs KB miss (gap A)"),
@@ -232,13 +236,20 @@ BETWEEN = (("0e", "0h", "0p"), ("0o", "0h", "0p"), ("2o", "2f", "0p"))
 SENTENCES = (("2", "–", "–"), ("2xt", "a passage gives you a missing fact", "at the moment"),
              ("2k", "the KB still has the other facts", "in the rules"),
              ("2kt", "the KB still has the other facts", "at the moment"),
-             ("2r", "go back to the KB", "in the rules"), ("2rt", "go back to the KB", "at the moment"))
+             ("2ka", "the KB still has the other facts", "on every search result"),
+             ("2r", "go back to the KB", "in the rules"), ("2rt", "go back to the KB", "at the moment"),
+             ("2ra", "go back to the KB", "on every search result"))
 NOTE_PAIRS = (("2xt", "2", "the moment alone"),
               ("2kt", "2xt", "at the moment: what the KB covers"),
               ("2rt", "2xt", "at the moment: the next step"),
               ("2rt", "2kt", "at the moment: the next step vs what the KB covers"),
               ("2kt", "2k", "what the KB covers: at the moment vs in the rules"),
               ("2rt", "2r", "the next step: at the moment vs in the rules"),
+              ("2ra", "2rt", "the next step: on every search result vs at the moment"),
+              ("2ra", "2r", "the next step: on every search result vs in the rules"),
+              ("2ra", "2", "the next step on every search result vs no sentence"),
+              ("2ra", "2ka", "on every search result: the next step vs what the KB covers"),
+              ("2ka", "2k", "what the KB covers: on every search result vs in the rules"),
               ("2k", "2", "what the KB covers, in the rules (gap A)"),
               ("2r", "2", "the next step, in the rules (gap A)"))
 
@@ -272,6 +283,8 @@ def report(run_dir, stats=None):
             e["_at"] = bridge_at(e, acts)
             e["_state"] = None if e["_at"] is None else detour_state(e, acts, e["_at"])
             e["_sig"] = None if e["_at"] is None else calls_sig(acts, e["_at"])
+            results = [o for n, _, o in acts if n in ("search", "read") and o.startswith("Observation:")]
+            e["_results"], e["_noted"] = len(results), sum("\n\nNote: " in o for o in results)
             n_pre = e.get("prefill_calls", len(pre))
             e["_pre_bridge"] = e["_at"] is not None and e["_at"] < n_pre
             e.pop("messages", None)
@@ -433,7 +446,7 @@ def report(run_dir, stats=None):
 
     def section7():
         full = {c: keyed(c) for c in ("0s", "0p", "0h", "0e", "0o", "0f")}
-        gapa = {c: keyed(c, "A") for c in ("2f", "2o", "2", "2k", "2r", "2xt", "2kt", "2rt")}
+        gapa = {c: keyed(c, "A") for c in ("2f", "2o", "2", "2k", "2r", "2xt", "2kt", "2rt", "2ka", "2ra")}
         by = {**full, **gapa}
         g_sem = table_of(sem)
 
@@ -441,8 +454,9 @@ def report(run_dir, stats=None):
             return sem is not None and all(g_sem(e) is not None for e in pairs)
 
         timed = [c for c in ("2xt", "2kt", "2rt") if by[c]]
+        always = [c for c in ("2ka", "2ra") if by[c]]
         states = any(by[c] for c in ("0e", "0o", "2o"))
-        if states or timed:
+        if states or timed or always:
             L.append("\n## 7. What in the detour? (gap A, same questions)\n")
         if states:
             L.append("### 7a. Prefilled states\n")
@@ -504,15 +518,17 @@ def report(run_dir, stats=None):
                 L.append(f"\n0e check: the prefilled search showed the bridge in {leak} of {len(by['0e'])} "
                          "episodes (it should be 0).")
 
-        if timed:
-            L.append("\n### 7b. The same sentence in the rules or at the moment (own moves)\n")
+        if timed or always:
+            L.append("\n### 7b. The same sentence in the rules, at the moment, or on every search result (own moves)\n")
             L.append("2xt, 2kt, 2rt: condition 2, and one sentence is appended once, as \"Note: ...\", to the first "
                      "search or read result that shows the bridge. 2xt: \"A passage above gives you a missing fact.\" "
                      "(the moment alone). 2kt: the sentence that 2k has in its rules (\"If a fact you need is missing "
                      "from the KB, the other facts you need are still in the KB.\"). 2rt: the sentence that 2r has in "
-                     "its rules (\"After a passage gives you a missing fact, go back to the KB: ...\"). Path shares "
-                     "are of the episodes in which a passage showed the bridge. \"same calls as condition 2\": the "
-                     "tool calls up to that result are the ones condition 2 made on the same question.\n")
+                     "its rules (\"After a passage gives you a missing fact, go back to the KB: ...\"). 2ka, 2ra: the "
+                     "sentence of 2k / 2r appended to every search and read result, whatever it shows (the run does "
+                     "not have to know the moment). Path shares are of the episodes in which a passage showed the "
+                     "bridge. \"same calls as condition 2\": the tool calls up to that result are the ones "
+                     "condition 2 made on the same question.\n")
             L.append("| cond | sentence | where | n | a passage showed the bridge | same calls as condition 2 up to "
                      "there | then: KB | searched on | answered right away | other KB entity only | searches / ep | "
                      "EM | semantic |")
@@ -555,12 +571,19 @@ def report(run_dir, stats=None):
                          f"{delta(a, b, ident, kb) + f' ({len(ident)})' if ident else '–'} | "
                          f"{delta(a, b, qs, g_sem) if ok else '–'} | "
                          f"{delta(a, b, qs, lambda e: float(e['_own_search']), 1.0, 2)} |")
-            noted = [e for c in timed for e in by[c].values()]
-            given = [e for e in noted if e.get("note_at") is not None]
-            L.append(f"\nNote check: given in {len(given)} of {len(noted)} episodes of {', '.join(timed)}; in "
-                     f"{frac(given, lambda e: e['note_at'] == e['_at'])}% of them at the result in which this report "
-                     f"first finds the bridge; {sum(e['_at'] is not None and e.get('note_at') is None for e in noted)} "
-                     "episodes with the bridge shown and no note.")
+            if timed:
+                noted = [e for c in timed for e in by[c].values()]
+                given = [e for e in noted if e.get("note_at") is not None]
+                L.append(f"\nNote check: given in {len(given)} of {len(noted)} episodes of {', '.join(timed)}; in "
+                         f"{frac(given, lambda e: e['note_at'] == e['_at'])}% of them at the result in which this "
+                         f"report first finds the bridge; "
+                         f"{sum(e['_at'] is not None and e.get('note_at') is None for e in noted)} "
+                         "episodes with the bridge shown and no note.")
+            if always:
+                xs = [e for c in always for e in by[c].values()]
+                L.append(f"\nNote check, {', '.join(always)}: on {sum(e['_noted'] for e in xs)} of "
+                         f"{sum(e['_results'] for e in xs)} search and read results of {len(xs)} episodes "
+                         "(it should be all of them).")
 
     def section8():
         own = [c for c in ("0s", "0n", "2", "2n") if eps.get(c)]
@@ -654,7 +677,9 @@ def report(run_dir, stats=None):
              "came last decides, 0o low means a passage that showed the bridge is enough, whatever came after. "
              "Section 7b: 2xt near 2 means the moment alone does nothing, so 2kt and 2rt are read against 2xt; "
              "2kt near 2xt means what the KB covers does not help even at the moment it is needed; 2kt well above "
-             "2xt and 2k means it helps when it arrives at that moment. Section 8: prefilled rows near the "
+             "2xt and 2k means it helps when it arrives at that moment. 2ra near 2rt means the sentence does not "
+             "need the moment: attaching it to every search result is enough; 2ra near 2r means the gain of 2rt "
+             "came from knowing the moment. Section 8: prefilled rows near the "
              "own-move rows of the same state mean the prefilled states stand in for what the agent does by "
              "itself; own-move rows with few episodes decide nothing.")
     md = "\n".join(L) + "\n"
@@ -665,7 +690,8 @@ def report(run_dir, stats=None):
 
 def across_models(all_stats):
     """Section 7 side by side for every model (None if no run has the conditions of scripts/detour.sh)."""
-    runs = [s for s in all_stats if s.get("between") or any(c in s.get("paths", {}) for c in ("2xt", "2kt", "2rt"))]
+    notes = ("2xt", "2kt", "2rt", "2ka", "2ra")
+    runs = [s for s in all_stats if s.get("between") or any(c in s.get("paths", {}) for c in notes)]
     if not runs:
         return None
     names = [s["name"] for s in runs]
@@ -693,9 +719,9 @@ def across_models(all_stats):
                 v = s["between"].get(c)
                 cells.append("–" if v is None else f"{num(v[0])} / {num(v[1])}")
             L.append(f"| {c} | {lo} and {hi} | " + " | ".join(cells) + " |")
-    if any(c in s["paths"] for s in runs for c in ("2xt", "2kt", "2rt")):
-        L += ["\n## The sentence in the rules or at the moment: after a passage showed the bridge, back to the KB (%) "
-              "/ answered right away (%) / semantic accuracy of all episodes (%)\n",
+    if any(c in s["paths"] for s in runs for c in notes):
+        L += ["\n## The sentence in the rules, at the moment, or on every search result: after a passage showed the "
+              "bridge, back to the KB (%) / answered right away (%) / semantic accuracy of all episodes (%)\n",
               f"| cond | sentence | where | {head} |", "|---|---|---|" + sep]
         for c, sent, where in SENTENCES:
             cells = []
@@ -714,6 +740,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+", help="run directories, e.g. runs/qwen3-32b-w18")
     ap.add_argument("--out", default=None, help="page across models for section 7, e.g. runs/cause_summary.md")
+    ap.add_argument("--brief", action="store_true",
+                    help="print only section 7b of each model (summary_cause.md is still written in full)")
     a = ap.parse_args()
     all_stats = []
     for r in a.runs:
@@ -721,7 +749,15 @@ def main():
             print(f"[cause] no episodes in {r}/pilot (skipped)")
             continue
         all_stats.append({})
-        print(report(r, all_stats[-1]))
+        md = report(r, all_stats[-1])
+        if a.brief:
+            start = md.find("### 7b.")
+            end = md.find("\n## ", start) if start >= 0 else -1
+            print(md.split("\n", 1)[0] + "  (section 7b only; the full report is in "
+                  + os.path.join(r, "pilot", "summary_cause.md") + ")\n")
+            print(md[start:end if end >= 0 else len(md)] if start >= 0 else "(no section 7b in this run)\n")
+        else:
+            print(md)
     try:
         md = across_models(all_stats)
     except Exception as ex:  # noqa: BLE001  (the per-model reports above are already written)

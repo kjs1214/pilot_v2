@@ -260,7 +260,7 @@ _NAIVE: dict = {}
 class Episode:
     def __init__(self, llm, kb: KnowledgeBase, search: BM25Search, inst, condition: str,
                  max_tool_calls: int = 15, meta=None, topk: int = 5, free_writes: bool = False,
-                 max_writes: int = 12, aux_source=()):
+                 max_writes: int = 12, aux_source=(), bridge_names=()):
         self.llm, self.kb, self.search_engine = llm, kb, search
         self.inst, self.cond = inst, condition
         c = CONDITIONS[condition]
@@ -294,9 +294,17 @@ class Episode:
         self.repeats = 0                 # identical search or read issued again
         self.judge_calls = 0             # entailment checks for verified writes (not agent tool calls)
         self.n_prefill = 0               # tool calls written into the transcript before the first turn
-        self.note = c.get("note")        # 2xt / 2kt / 2rt: a sentence given once, when a passage shows the bridge
-        self.note_at = None              # index of the tool call whose result carried the note
+        # a sentence appended to search / read results: once, to the first result that shows the bridge
+        # (2xt, 2kt, 2rt), or to every result (2ka, 2ra: note_when "always")
+        self.note = c.get("note")
+        self.note_when = c.get("note_when", "moment") if self.note else None
+        self.note_at = None              # index of the first tool call whose result carried the note
+        self.note_n = 0                  # results that carried it
         self.bridge_key = re.sub(r"\s*\(.*?\)\s*$", "", norm(inst.gold_fill)).strip()
+        # names under which the bridge counts as shown: its KB name, and any other name the run gives
+        # (the train-only-KB runs add the Wikipedia page title, as their report matches it)
+        keys = [self.bridge_key] + [re.sub(r"\s*\(.*?\)\s*$", "", norm(n)).strip() for n in bridge_names if n]
+        self.bridge_keys = [k for i, k in enumerate(keys) if k and k not in keys[:i]]
         self.naive_rank = naive_rank(search, inst, self.blocked)
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
         other = inst.t2[2] if inst.fact_hop == 1 else inst.t1[2]      # value of the other chain fact
@@ -419,13 +427,20 @@ class Episode:
         return out
 
     def _with_note(self, name: str, obs: str, index: int) -> str:
-        """2xt / 2kt / 2rt: the condition's sentence is appended, once, to the first search or read result
-        that shows the bridge (the name itself, as the reports match it). index: position of this tool
-        call among all tool calls of the episode."""
-        if (not self.note or self.note_at is not None or name not in ("search", "read")
-                or not self.bridge_key or self.bridge_key not in norm(obs)):
+        """The condition's sentence, appended to a search or read result. 2xt / 2kt / 2rt: once, to the
+        first result that shows the bridge (the name itself, as the reports match it). 2ka / 2ra: to every
+        result, whatever it shows. index: position of this tool call among all tool calls of the episode."""
+        if not self.note or name not in ("search", "read"):
             return obs
-        self.note_at = index
+        if self.note_when != "always":
+            if self.note_at is not None:
+                return obs
+            text = norm(obs)
+            if not any(k in text for k in self.bridge_keys):
+                return obs
+        if self.note_at is None:
+            self.note_at = index
+        self.note_n += 1
         return obs + "\n\nNote: " + NOTES[self.note]
 
     def _write_prefilled(self, messages, thought, name, args, obs):
@@ -632,7 +647,7 @@ class Episode:
             # same entity under its other name (page title vs KB label) also counts as correct
             "alias": float(bool(pred) and inst.answer in self.kb.resolve(pred)),
             "finish": finish, "n_tool_calls": n_tool, "calls": dict(self.calls), "prefill_calls": self.n_prefill,
-            "note": self.note, "note_at": self.note_at,
+            "note": self.note, "note_when": self.note_when, "note_at": self.note_at, "note_n": self.note_n,
             "format_errors": fmt_errors,
             "gap": [inst.gap_subject, inst.gap_relation], "gold_fill": inst.gold_fill,
             "fact_hop": inst.fact_hop, "subj_freq": inst.subj_freq, "fill_freq": inst.fill_freq,

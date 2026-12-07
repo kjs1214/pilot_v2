@@ -22,7 +22,10 @@
 # SKIP_CAUSE=1 / SKIP_TRAINKB=1 leave one of the two out.
 # TRAINKB_CONDS="NP:2;NA:2,2r,2s;NN:2,2r,2s" changes the conditions of B (see scripts/control.sh).
 # CAUSE_VARIANTS=A runs the conditions of A on gap A only (see scripts/detour.sh).
-# SHOW_CONDS=0e,2kt prints one conversation of the main model for each of these conditions before the reports.
+# TRAINKB_CATS=NP,NA,NB,NN adds the category NB to B (see scripts/remind.sh).
+# SHOW_CONDS=0e,2kt prints one conversation of the main model for each of these conditions before the reports
+# (SHOW_TK_CONDS: the same for the train-only-KB run). A conversation with a note in it is taken if there is one.
+# CAUSE_BRIEF=1 prints only section 7b of each model's cause report (the files are written in full).
 # ALT_JUDGE=<model> scores the same episodes a second time with another judge (semantic_alt.jsonl) and
 # prints how often the two judges agree (runs/judge_agreement.md).
 set -uo pipefail
@@ -110,18 +113,24 @@ stage "5 Search-R1 EM" "$PY" scripts/score_searchr1.py $ALL_RUNS --out "$RUNS_DI
 if [ -n "${SHOW_CONDS:-}" ] && [ -z "${SKIP_CAUSE:-}" ]; then
   echo; echo "################ [extend] ONE CONVERSATION PER CONDITION ($MAIN_TAG: $SHOW_CONDS)"
   for c in ${SHOW_CONDS//,/ }; do
-    "$PY" scripts/show.py "$RUNS_DIR/$MAIN_TAG/pilot" --condition "$c" --limit 1 --chars "${SHOW_CHARS:-500}" || true
+    "$PY" scripts/show.py "$RUNS_DIR/$MAIN_TAG/pilot" --condition "$c" --limit 1 --chars "${SHOW_CHARS:-500}" --prefer-noted || true
+  done
+fi
+if [ -n "${SHOW_TK_CONDS:-}" ] && have_tk; then
+  echo; echo "################ [extend] ONE CONVERSATION PER CONDITION, TRAIN-ONLY KB ($MAIN_TAG: $SHOW_TK_CONDS)"
+  for c in ${SHOW_TK_CONDS//,/ }; do
+    "$PY" scripts/show.py "$RUNS_DIR/$MAIN_TAG/trainkb" --condition "$c" --limit 1 --chars "${SHOW_CHARS:-500}" --prefer-noted || true
   done
 fi
 if [ -z "${SKIP_CAUSE:-}" ]; then
   echo; echo "################ [extend] CAUSE REPORT"
   # shellcheck disable=SC2086
-  "$PY" scripts/cause_report.py $RUN_DIRS --out "$RUNS_DIR/cause_summary.md" || echo "[extend] cause_report.py failed"
+  "$PY" scripts/cause_report.py $RUN_DIRS --out "$RUNS_DIR/cause_summary.md" ${CAUSE_BRIEF:+--brief} || echo "[extend] cause_report.py failed"
 fi
 if have_tk; then
   echo; echo "################ [extend] TRAIN-ONLY KB REPORT"
   # shellcheck disable=SC2086
-  "$PY" scripts/trainkb_report.py $RUN_DIRS --ref-data-dir "$W18_DATA" --out "$RUNS_DIR/trainkb_summary.md" || echo "[extend] trainkb_report.py failed"
+  "$PY" scripts/trainkb_report.py $RUN_DIRS --ref-data-dir "$W18_DATA" --trainkb-data-dir "$TK_DATA" --out "$RUNS_DIR/trainkb_summary.md" || echo "[extend] trainkb_report.py failed"
 fi
 if [ -n "${ALT_JUDGE:-}" ] && [ -n "$DIRS" ]; then
   echo; echo "################ [extend] JUDGE AGREEMENT"

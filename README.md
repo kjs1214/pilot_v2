@@ -93,6 +93,19 @@ KB로 돌아가는 것 자체의 가치다. 의미 채점은 두 번째 판정 �
 (온도 0). 보고서 7절이 새 조건이고, 8절은 새로 돌리는 것 없이 모델이 **스스로 한** 우회를 같은 상태의 미리 넣은 우회
 (`0f`, `0h`, `2f`)와 같은 문항끼리 견준다.
 
+**그 순간을 모르고 붙여도 되는가** (`scripts/remind.sh`, 프롬프트 v5.7): `2rt`는 다리가 나온 결과가 어느 것인지 알아야 붙일 수
+있다. 아래 두 조건은 아무것도 모르는 채로 **모든 검색·정독 결과** 끝에 같은 문장을 붙인다.
+
+| 조건 | 지시 | 모든 검색 결과에 붙는 문장 | 보는 것 |
+|---|---|---|---|
+| `2ra` | `2`와 같음 | `2r`의 문장("KB로 돌아가라") | `2rt`만큼 돌아오나(`2ra − 2rt`), 규칙에 둘 때보다 나은가(`2ra − 2r`) |
+| `2ka` | `2`와 같음 | `2k`의 문장("나머지 필요한 사실은 KB에 있다") | 이 자리에서도 정보는 안 듣고 다음 걸음은 듣나(`2ra − 2ka`) |
+
+같은 Job이 train만으로 만든 KB를 네 갈래 전부로 넓힌다: `NA`(첫 사실만 없음)에 `2rt`·`2ra`, `NN`(둘 다 없음)에 `2ra`,
+`NP`(다 있음)에 `2r`·`2ra`, 새 갈래 `NB`(둘째 사실만 없음)에 `2`·`2r`·`2ra`. 네 갈래가 모두 있는 조건(`2`, `2r`, `2ra`)은
+갈래가 실제로 나오는 비율로 가중해 **KB 전체** 정답률과 호출 수를 낸다(`summary_trainkb.md` 5절). 빈칸이 어디 있는지
+아무도 모르는 상황에서 그 문장이 주는 순효과다.
+
 **train만으로 만든 KB** (`scripts/extend.sh`): 위 실험의 KB는 dev 문항의 정답 근거(에 train의 근거를 더한 것)로 만들고 사실 하나를 지운 것이다.
 여기서는 KB를 2Wiki **train 문항의 근거 triple만으로** 만든다(이름 별칭도 train에서만). dev의 사실은 하나도 넣지 않고,
 아무것도 지우지 않는다. 문항은 지금까지와 같은 dev 사슬 문항이고, 그 KB에 원래 무엇이 들어 있느냐로 나눈다.
@@ -207,6 +220,6 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `scripts/prepare_trainkb.py` · `run_trainkb.py` | train만으로 만든 KB: 데이터 준비, 문항 선택과 에피소드 실행 |
 | `scripts/behavior.py` · `rq_checks.py` · `final_report.py` · `cause_report.py` · `trainkb_report.py` | 요약 표 |
 | `scripts/rescore.py` · `judge_agreement.py` | 의미 채점, 두 판정 모델의 일치율 |
-| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` · `control.sh` · `detour.sh` | 실행 배치 |
+| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` · `control.sh` · `detour.sh` · `remind.sh` | 실행 배치 |
 
 이전 실험(2Wiki 문단 + BM25 환경의 조건 사다리, 두 단계 설계)과 세부 절차는 `RUNBOOK.md`에 있다.

@@ -440,3 +440,32 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 
 `0e`의 검색 결과에는 다리가 없지만, 같은 이름의 다른 대상에 대한 문단이 끼어 KB와 다른 값을 말하는 경우가 있을 수 있다.
 `0e`가 예상 밖이면 대화 기록부터 본다: `$PY scripts/show.py runs/<모델>-w18/pilot --condition 0e --limit 5`.
+
+### 그 순간을 모르고 붙여도 되는가: `scripts/remind.sh` (프롬프트 v5.7)
+
+`extend.sh`를 조건만 바꿔 다시 부른다. 끝난 에피소드는 건너뛴다. **다른 Job과 동시에 돌리지 않는다.**
+
+- **만든 빈칸 A (모델당 300문항 × 2조건):** `2ra`(모든 검색 결과에 "KB로 돌아가라"), `2ka`(모든 검색 결과에 "나머지는 KB에 있다").
+- **train만으로 만든 KB (갈래당 300문항):** `NA`에 `2rt`·`2ra`, `NN`에 `2ra`, `NP`에 `2r`·`2ra`, `NB`에 `2`·`2r`·`2ra`.
+  `NB`는 처음 도는 갈래라 주 모델이 문항을 새로 고른다(문단이 두 사실을 말하는지 판정).
+- **두 번째 판정 모델:** 새 에피소드의 의미 채점을 phi-4로 한 번 더 한다.
+
+VESSL Job(설정은 앞과 같다. 예상 7시간 안팎):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/remind.sh'
+```
+
+보고서 앞에 주 모델의 대화가 찍힌다(만든 빈칸의 `2ra` 하나, train-only KB의 `2rt`·`2ra` 하나씩. 문장이 붙은 대화를 고른다).
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| `runs/cause_summary.md` 마지막 두 표의 `2ra` | 다리를 문단에서 본 뒤 KB로 돌아간 비율. `2rt`(그 순간) 수준이면 순간을 몰라도 된다. `2r`(규칙) 수준이면 `2rt`의 이득은 순간을 안 덕이다 |
+| 같은 표의 `2ra − 2ka` | 모든 결과에 붙이는 자리에서도 정보 문장은 안 듣고 다음 걸음 문장만 듣는가 |
+| `summary_cause.md` 7b절 끝의 `Note check, 2ka, 2ra` | 문장이 붙은 검색·정독 결과 수. 전부여야 한다 |
+| `runs/trainkb_summary.md` 마지막 표 | 모델별로 `NA` 복귀율과 정답률(`2`/`2r`/`2rt`/`2ra`), `NN`·`NP`·`NB` 정답률(`2`/`2r`/`2ra`), KB 전체 정답률과 차이 |
+| `summary_trainkb.md` 3절 | 같은 문항에서의 차이. `NN`·`NP`·`NB`의 `2ra − 2`가 손해 확인이다(돌아가도 소용없거나 돌아갈 일이 없는 문항). `NB`는 둘째 사실이 빈칸이라 "KB 복귀" 열이 없다 |
+| `summary_trainkb.md` 5절 | 네 갈래를 실제 비율로 가중한 KB 전체. `2ra − 2`가 0보다 크면, 빈칸이 어디 있는지 모르는 채로 문장을 붙여도 전체로 이득이다 |
+| `summary_trainkb.md` 3절 끝의 `Note check` | `2rt`: 문장이 다리가 처음 나온 결과에 붙었는지. `2ra`: 모든 검색·정독 결과에 붙었는지 |
+
+train-only KB에서 `2rt`는 다리를 KB 이름이나 위키백과 문서 제목으로 알아본다(그 보고서가 다리를 찾는 방식과 같다).

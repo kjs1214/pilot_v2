@@ -29,9 +29,14 @@ def main():
     ap.add_argument("--finish", help="only episodes that ended this way: answer, budget, format, context")
     ap.add_argument("--limit", type=int, default=5)
     ap.add_argument("--chars", type=int, default=900)
+    ap.add_argument("--prefer-noted", action="store_true",
+                    help="episodes in which a note was appended to a result come first")
     a = ap.parse_args()
     shown = 0
-    for e in read_jsonl(os.path.join(a.run_dir, "episodes.jsonl")):
+    rows = read_jsonl(os.path.join(a.run_dir, "episodes.jsonl"))
+    if a.prefer_noted:
+        rows = sorted(rows, key=lambda e: e.get("note_at") is None)      # stable: file order within each group
+    for e in rows:
         if a.qid and e["qid"] != a.qid:
             continue
         if a.variant and e["variant"] != a.variant:

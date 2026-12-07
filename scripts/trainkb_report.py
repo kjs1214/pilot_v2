@@ -8,7 +8,11 @@ The KB is built from the 2Wiki train split alone; the questions are dev chain qu
 X --r1--> D --r2--> Y, grouped by what that KB happens to contain:
   NP  both chain facts are in the KB                     (nothing missing; compare with 0s)
   NA  the first-hop fact is missing, the second is there  (compare with gaps A and C)
+  NB  the first-hop fact is there, the second is missing
   NN  both are missing                                    (going back to the KB finds nothing)
+Conditions: 2 (the base rule), 2r ("go back to the KB" in the rules), 2s ("stay with the passages"),
+2rt (the 2r sentence appended once to the first search or read result that shows D: the run knows the
+moment), 2ra (the 2r sentence appended to every search and read result: nothing about the question is used).
 What the agent did after a passage showed the bridge D is classified as in scripts/cause_report.py:
   KB            looked D up in the KB
   searched on   no such lookup, at least one more search
@@ -21,6 +25,7 @@ judge's semantic score when <run>/trainkb/semantic.jsonl exists.
 import argparse
 import json
 import os
+import random
 import sys
 from collections import Counter, defaultdict
 
@@ -36,8 +41,50 @@ CAT_NAME = {"NP": "NP both facts in the KB", "NA": "NA first-hop fact missing", 
 X_NAME = {"absent": "X is not in the KB at all", "no_subject": "X is known only as an object",
           "other_facts": "X has other facts"}
 PATHS = ("kb", "search", "answer", "other")
-CONTRASTS = [("2r", "2"), ("2s", "2"), ("2r", "2s")]
+CONTRASTS = [("2r", "2"), ("2s", "2"), ("2r", "2s"), ("2rt", "2"), ("2rt", "2r"),
+             ("2ra", "2"), ("2ra", "2r"), ("2ra", "2rt")]
+ALL_CATS = ("NP", "NA", "NB", "NN")
 pct, mean = CR.pct, CR.mean
+
+
+def load_weights(data_dir):
+    """Share of the prepared dev questions in each category (trainkb_stats.json of scripts/prepare_trainkb.py):
+    how often each kind of gap occurs in the train-only KB. None if the file is not there."""
+    try:
+        with open(os.path.join(data_dir, "trainkb_stats.json"), encoding="utf-8") as f:
+            n = json.load(f)["prepared"]
+        total = sum(n[c] for c in ALL_CATS)
+        return {c: n[c] / total for c in ALL_CATS}
+    except Exception as e:  # noqa: BLE001
+        print(f"[trainkb] no category counts in {data_dir} ({type(e).__name__}: {e}): no whole-KB numbers")
+        return None
+
+
+def whole(by, cond, weights, f):
+    """Mean of f over the whole KB: the category means weighted by how often the categories occur.
+    None unless the condition ran in every category."""
+    if not weights or any(not by.get((c, cond)) for c in ALL_CATS):
+        return None
+    return sum(weights[c] * mean(f(e) for e in by[(c, cond)]) for c in ALL_CATS)
+
+
+def whole_delta(by, c2, c1, weights, f, scale=100.0, digits=1, b=2000):
+    """c2 - c1 over the whole KB on the same questions (resampled within each category); "–" if a
+    category is missing in one of the two."""
+    if not weights:
+        return "–"
+    d = {}
+    for c in ALL_CATS:
+        x = {e["qid"]: e for e in by.get((c, c2), [])}
+        y = {e["qid"]: e for e in by.get((c, c1), [])}
+        d[c] = [f(x[q]) - f(y[q]) for q in sorted(set(x) & set(y))]
+        if not d[c]:
+            return "–"
+    rnd = random.Random(0)
+    m = sum(weights[c] * mean(d[c]) for c in ALL_CATS)
+    ms = sorted(sum(weights[c] * mean(rnd.choice(d[c]) for _ in d[c]) for c in ALL_CATS) for _ in range(b))
+    lo, hi = ms[int(0.025 * b)], ms[int(0.975 * b)]
+    return f"{scale * m:+.{digits}f} [{scale * lo:+.{digits}f}, {scale * hi:+.{digits}f}]"
 
 
 def load_gold(path):
@@ -90,12 +137,18 @@ def load_run(run_dir, S, by_q):
             if not line.strip():
                 continue
             e = json.loads(line)
+            acts = B.actions(e)
             if e.get("fact_hop") == 1:
                 e["_path"], e["_lookup"], e["_searches"] = path_of(
                     e, [e["gold_fill"], e.get("title1")], [e["gap"][0], e.get("title0")])
+                d_keys = [k for k in (B.key(n) for n in (e["gold_fill"], e.get("title1"))) if k]
+                e["_at"] = next((i for i, (n, _, o) in enumerate(acts)
+                                 if n in ("search", "read") and any(k in B.key(o) for k in d_keys)), None)
             else:
-                e["_path"], e["_lookup"] = None, None
-                e["_searches"] = sum(n == "search" for n, _, _ in B.actions(e))
+                e["_path"], e["_lookup"], e["_at"] = None, None, None
+                e["_searches"] = sum(n == "search" for n, _, _ in acts)
+            results = [o for n, _, o in acts if n in ("search", "read") and o.startswith("Observation:")]
+            e["_results"], e["_noted"] = len(results), sum("\n\nNote: " in o for o in results)
             golds, _, _ = S.gold_for(e, by_q)
             pred = S.answer_of(e)
             e["_em"] = float(em_check(pred, golds)) if pred is not None else 0.0
@@ -152,7 +205,42 @@ def constructed(run_dir, titles):
     return out
 
 
-def report(run_dir, S, by_q, titles):
+def whole_section(by, weights):
+    """Section 5: the four categories put together, weighted by how often they occur."""
+    conds = [c for c in sorted({k[1] for k in by}) if all(by.get((cat, c)) for cat in ALL_CATS)]
+    if not weights or not conds:
+        return []
+    em = lambda e: e["_em"]                                    # noqa: E731
+    calls = lambda e: float(e["n_tool_calls"])                 # noqa: E731
+    L = ["\n## 5. The KB as a whole (%)\n",
+         "The four categories weighted by how often they occur among the prepared dev questions ("
+         + ", ".join(f"{c} {pct(weights[c])}%" for c in ALL_CATS) + "). Accuracy: the judge's semantic score when "
+         "the episode has one, else lenient. Only conditions that ran in every category.\n",
+         "| cond | NP | NA | NB | NN | whole KB | whole KB: Search-R1 EM | whole KB: tool calls | whole KB: searches |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for c in conds:
+        L.append(f"| {c} | " + " | ".join(pct(mean(best(e) for e in by[(cat, c)])) for cat in ALL_CATS)
+                 + f" | {pct(whole(by, c, weights, best))} | {pct(whole(by, c, weights, em))} | "
+                 f"{whole(by, c, weights, calls):.2f} | {whole(by, c, weights, lambda e: float(e['_searches'])):.2f} |")
+    pairs = [(c2, c1) for c2, c1 in CONTRASTS if c2 in conds and c1 in conds]
+    if pairs:
+        L += ["\nSame questions (pp or calls, 95% CI; resampled within each category).\n",
+              "| contrast | Δ whole KB accuracy | Δ whole KB Search-R1 EM | Δ whole KB tool calls | "
+              "Δ accuracy by category: NP / NA / NB / NN |", "|---|---|---|---|---|"]
+        for c2, c1 in pairs:
+            per = []
+            for cat in ALL_CATS:
+                x = {e["qid"]: e for e in by[(cat, c2)]}
+                y = {e["qid"]: e for e in by[(cat, c1)]}
+                qs = sorted(set(x) & set(y))
+                per.append(f"{100 * mean(best(x[q]) - best(y[q]) for q in qs):+.1f}" if qs else "–")
+            L.append(f"| {c2} − {c1} | {whole_delta(by, c2, c1, weights, best)} | "
+                     f"{whole_delta(by, c2, c1, weights, em)} | {whole_delta(by, c2, c1, weights, calls, 1.0, 2)} | "
+                     + " / ".join(per) + " |")
+    return L
+
+
+def report(run_dir, S, by_q, titles, weights=None):
     d = os.path.join(run_dir, "trainkb")
     eps = load_run(run_dir, S, by_q)
     by = defaultdict(list)
@@ -232,28 +320,45 @@ def report(run_dir, S, by_q, titles):
             a = {e["qid"]: e for e in by.get((c, c2), [])}
             b = {e["qid"]: e for e in by.get((c, c1), [])}
             qs = sorted(set(a) & set(b))
-            if not qs or a[qs[0]].get("fact_hop") != 1:
+            if not qs:
                 continue
+            hop1 = a[qs[0]].get("fact_hop") == 1      # NB is about the second hop: no "back to the KB" there
             both_sem = all(a[q]["_sem"] is not None and b[q]["_sem"] is not None for q in qs)
             shown = [q for q in qs if a[q]["_path"] is not None and b[q]["_path"] is not None]
+            kb = [float(a[q]["_path"] == "kb") - float(b[q]["_path"] == "kb") for q in shown]
             rows.append(f"| {c2} − {c1} | {CAT_NAME[c]} | {len(qs)} | "
-                        f"{ci([float(a[q]['_lookup']) - float(b[q]['_lookup']) for q in qs])} | "
-                        f"{ci([float(a[q]['_path'] == 'answer') - float(b[q]['_path'] == 'answer') for q in shown])} | "
-                        f"{ci([B.lenient(a[q]) - B.lenient(b[q]) for q in qs])} | "
+                        + (f"{ci([float(a[q]['_lookup']) - float(b[q]['_lookup']) for q in qs])} | {ci(kb)} | "
+                           f"{ci([float(a[q]['_path'] == 'answer') - float(b[q]['_path'] == 'answer') for q in shown])}"
+                           if hop1 else "– | – | –") +
+                        f" | {ci([B.lenient(a[q]) - B.lenient(b[q]) for q in qs])} | "
                         f"{ci([a[q]['_em'] - b[q]['_em'] for q in qs])} | "
                         + (ci([a[q]['_sem'] - b[q]['_sem'] for q in qs]) if both_sem else "–") +
                         f" | {ci([float(a[q]['n_tool_calls'] - b[q]['n_tool_calls']) for q in qs], 1.0, 2)} | "
                         f"{ci([float(a[q]['_searches'] - b[q]['_searches']) for q in qs], 1.0, 2)} |")
     if rows:
-        L.append("\n## 3. One more sentence in the rule, same questions (pp or calls, 95% CI)\n")
-        L.append("2r: \"go back to the KB\". 2s: the same kind of sentence with the passages as the target (\"stay "
-                 "with the passages\"). 2r − 2s is what going to the KB adds over being told to take one more step: "
-                 "it should show in NA (the KB has the next fact) and not in NN (the KB has nothing). "
-                 "\"answered right away\": among questions where a passage showed D in both conditions.\n")
-        L.append("| contrast | category | n | Δ looked D up in the KB | Δ answered right away | Δ lenient | "
-                 "Δ Search-R1 EM | Δ semantic | Δ tool calls | Δ searches |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|")
+        L.append("\n## 3. One more sentence, same questions (pp or calls, 95% CI)\n")
+        L.append("2r: \"go back to the KB\" in the rules. 2s: the same kind of sentence with the passages as the "
+                 "target (\"stay with the passages\"). 2r − 2s is what going to the KB adds over being told to take "
+                 "one more step: it should show in NA (the KB has the next fact) and not in NN (the KB has nothing). "
+                 "2rt: the 2r sentence appended once to the first search or read result that shows D (the run knows "
+                 "the moment). 2ra: the 2r sentence appended to every search and read result (nothing about the "
+                 "question is used). \"back to the KB\" and \"answered right away\": among questions where a passage "
+                 "showed D in both conditions.\n")
+        L.append("| contrast | category | n | Δ looked D up in the KB (any point) | Δ back to the KB | "
+                 "Δ answered right away | Δ lenient | Δ Search-R1 EM | Δ semantic | Δ tool calls | Δ searches |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
         L += rows
+    timed = [e for e in eps if e.get("note_when") == "moment"]
+    always = [e for e in eps if e.get("note_when") == "always"]
+    if timed:
+        given = [e for e in timed if e.get("note_at") is not None]
+        L.append(f"\nNote check, 2rt: given in {len(given)} of {len(timed)} episodes; in "
+                 f"{pct(mean(e['note_at'] == e['_at'] for e in given)) if given else '–'}% of them at the result in "
+                 f"which this report first finds D; "
+                 f"{sum(e['_at'] is not None and e.get('note_at') is None for e in timed)} episodes with D shown and no note.")
+    if always:
+        L.append(f"\nNote check, 2ra: on {sum(e['_noted'] for e in always)} of {sum(e['_results'] for e in always)} "
+                 f"search and read results of {len(always)} episodes (it should be all of them).")
 
     try:
         con = constructed(run_dir, titles)
@@ -290,6 +395,13 @@ def report(run_dir, S, by_q, titles):
             L.append(f"| first-hop fact missing, cond {cond}: Search-R1 EM | {con_em(cond)} | "
                      f"NA: {nat_cell('NA', cond, lambda e: e['_em'])} |")
 
+    try:
+        L += whole_section(by, weights)
+    except Exception as e:  # noqa: BLE001  (a new table must not take the earlier ones down with it)
+        import traceback
+        traceback.print_exc()
+        L.append(f"\n[section 5 could not be built: {type(e).__name__}: {e}]")
+
     md = "\n".join(L) + "\n"
     with open(os.path.join(d, "summary_trainkb.md"), "w", encoding="utf-8") as f:
         f.write(md)
@@ -302,6 +414,8 @@ def main():
     ap.add_argument("--flashrag", default=os.path.join("data", "flashrag", "2wikimultihopqa", "dev.jsonl"))
     ap.add_argument("--ref-data-dir", default="data_wiki18",
                     help="data dir of the main runs (page titles for the comparison in section 4)")
+    ap.add_argument("--trainkb-data-dir", default="data_wiki18_trainkb",
+                    help="data dir of scripts/prepare_trainkb.py (category counts for the whole-KB numbers)")
     ap.add_argument("--out", default=None, help="write every page and the cross-model table here")
     a = ap.parse_args()
     paths = [r for r in a.runs if os.path.exists(os.path.join(r, "trainkb", "episodes.jsonl"))]
@@ -313,9 +427,10 @@ def main():
     S, by_q = load_gold(a.flashrag)
     titles = {r["key"]: (r.get("title0"), r.get("title1"))
               for r in read_jsonl(os.path.join(a.ref_data_dir, "instances.jsonl"))}
-    pages, rows, rows2 = [], [], []
+    weights = load_weights(a.trainkb_data_dir)
+    pages, rows, rows2, rows3 = [], [], [], []
     for r in paths:
-        md, by, name = report(r, S, by_q, titles)
+        md, by, name = report(r, S, by_q, titles, weights)
         print(md)
         pages.append(md)
 
@@ -346,6 +461,19 @@ def main():
                          f"{dcell('NN', '2r', '2s', em)} | "
                          f"{dcell('NA', '2r', '2s', lambda e: float(e['n_tool_calls']), 1.0, 2)} | "
                          f"{dcell('NN', '2r', '2s', lambda e: float(e['n_tool_calls']), 1.0, 2)} |")
+        if by.get(("NA", "2ra")) or by.get(("NA", "2rt")):
+            def trio(c, conds, f, flt=lambda e: True):
+                return " / ".join(cell(c, cond, f, flt) for cond in conds)
+
+            def wcell(cond):
+                v = whole(by, cond, weights, best)
+                return "–" if v is None else pct(v)
+            rows3.append(f"| {name} | {trio('NA', ('2', '2r', '2rt', '2ra'), kb, shown)} | "
+                         f"{trio('NA', ('2', '2r', '2rt', '2ra'), best)} | {trio('NN', ('2', '2r', '2ra'), best)} | "
+                         f"{trio('NP', ('2', '2r', '2ra'), best)} | {trio('NB', ('2', '2r', '2ra'), best)} | "
+                         f"{wcell('2')} / {wcell('2r')} / {wcell('2ra')} | "
+                         f"{whole_delta(by, '2ra', '2', weights, best)} | {whole_delta(by, '2ra', '2r', weights, best)} | "
+                         f"{whole_delta(by, '2ra', '2', weights, lambda e: float(e['n_tool_calls']), 1.0, 2)} |")
     table = "\n".join([
         "# Train-only KB — across models (%)\n",
         "\"back to the KB\": looked the bridge D up in the KB after a passage showed it. a → b: cond 2 → cond 2r "
@@ -361,6 +489,18 @@ def main():
             "| model | NA answered right away: 2 / 2s / 2r | NA Δ semantic | NN Δ semantic | NA Δ Search-R1 EM | "
             "NN Δ Search-R1 EM | NA Δ tool calls | NN Δ tool calls |",
             "|---|---|---|---|---|---|---|---|"] + rows2) + "\n"
+    if rows3:
+        table += "\n".join([
+            "\n## \"Go back to the KB\" in the rules (2r), at the moment (2rt), on every search result (2ra)\n",
+            "2rt needs to know which result shows the bridge; 2r and 2ra use nothing about the question. "
+            "\"back to the KB\": after a passage showed the bridge D. Accuracy: the judge's semantic score when the "
+            "episode has one, else lenient. Whole KB: the four categories weighted by how often they occur"
+            + (" (" + ", ".join(f"{c} {pct(weights[c])}%" for c in ALL_CATS) + ")" if weights else "")
+            + "; differences on the same questions (pp or calls, 95% CI).\n",
+            "| model | NA back to the KB: 2 / 2r / 2rt / 2ra | NA accuracy: 2 / 2r / 2rt / 2ra | "
+            "NN accuracy: 2 / 2r / 2ra | NP accuracy: 2 / 2r / 2ra | NB accuracy: 2 / 2r / 2ra | "
+            "whole KB accuracy: 2 / 2r / 2ra | whole KB Δ 2ra − 2 | whole KB Δ 2ra − 2r | whole KB Δ tool calls 2ra − 2 |",
+            "|---|---|---|---|---|---|---|---|---|---|"] + rows3) + "\n"
     print(table)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:

@@ -12,7 +12,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.6"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt (others unchanged)
+PROMPT_VERSION = "v5.7"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -165,6 +165,19 @@ CONDITIONS.update({
     "2rt": dict(search=True, add=None, gap=False, hint=False, full_kb=False, note="back"),
 })
 for _c in ("0e", "0o", "2o", "2xt", "2kt", "2rt"):
+    RULES[_c] = _SEARCH
+
+# The same sentences without knowing the moment (scripts/remind.sh): the sentence is appended, as
+# "Note: ...", to EVERY search and read result, whatever it shows. Nothing about the question is used,
+# so a system can do this as it is.
+#   2ka : the sentence of 2k        2ra : the sentence of 2r
+# 2ra - 2rt is "every result" against "the one result that shows the bridge" (2rt has to know which one);
+# 2ra - 2r is the same sentence on the search results against in the rules.
+CONDITIONS.update({
+    "2ka": dict(search=True, add=None, gap=False, hint=False, full_kb=False, note="cover", note_when="always"),
+    "2ra": dict(search=True, add=None, gap=False, hint=False, full_kb=False, note="back", note_when="always"),
+})
+for _c in ("2ka", "2ra"):
     RULES[_c] = _SEARCH
 
 FORMAT = (
