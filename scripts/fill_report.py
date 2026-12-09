@@ -22,9 +22,18 @@ The criterion was fixed before the first run (main model, whole KB, same questio
   GO       method - baseline: accuracy >= +5.0 pp AND tool calls <= +1.00 per question
   STOP     accuracy < +3.0 pp
   DISCUSS  anything else
+
+--rule direction (scripts/verify4u.sh): the held-out check of 4u, written in DESIGN.md (section 12) before
+the run. --heldout NAME keeps only the questions listed in <run>/trainkb/NAME (the list the job ran), and the
+same questions are compared within each model. Across the models:
+  A  method - baseline > 0 in at least --gap-share (5/6) of the cells model x NA / NB / NN
+  B  method - baseline >= --np-floor (-3.0 pp) on NP in every model
+  C  --proc-cond - --proc-base (4un - 4p) > 0 on the whole KB in at least --proc-share (3/4) of the models
+  PASS = A and B and C
 """
 import argparse
 import json
+import math
 import os
 import random
 import sys
@@ -36,6 +45,7 @@ import behavior as B  # noqa: E402
 import cause_report as CR  # noqa: E402
 import trainkb_report as T  # noqa: E402
 from kbgap.searchr1_em import em_check  # noqa: E402
+from kbgap.text import norm  # noqa: E402
 
 ALL_CATS = T.ALL_CATS
 GO_ACC, STOP_ACC, GO_CALLS = 5.0, 3.0, 1.0          # pp, pp, tool calls per question
@@ -46,7 +56,9 @@ LABEL = {
     "3": "+ write back by rule (checked kb_add)", "G": "fill from the model's memory, no search",
     "4p": "named fact -> passages (find)", "4u": "named fact -> KB line, unchecked",
     "4": "named fact -> KB line, checked (kb_fill)",
+    "4un": "4u without \"answer only from facts in the KB\"",
 }
+GAP_CATS = ("NA", "NB", "NN")
 MISSING = {"NA": (1,), "NB": (2,), "NN": (1, 2)}     # chain facts the train-only KB lacks, by category
 pct, mean = CR.pct, CR.mean
 
@@ -61,7 +73,27 @@ def prompt_chars(msgs) -> int:
     return total
 
 
-def load(run_dir, conds, S, by_gold):
+def suggested_fills(acts, fills):
+    """kb_fill / find calls whose subject is a name the KB had offered under "Similar names" after a failed
+    lookup: the hop of each such call (None: the call was about no fact of the chain)."""
+    offered, out, left = set(), [], [f for f in fills if f.get("tool") in ("kb_fill", "find")]
+    for n, a, o in acts:
+        if n == "kb_lookup" and "Similar names:" in o:
+            for nm in o.split("Similar names:", 1)[1].split("\n")[0].split(";"):
+                nm = nm.strip().rstrip(".").strip()
+                if nm:
+                    offered.add(norm(nm))
+        elif n in ("kb_fill", "find"):
+            subj = str((a or {}).get("subject") or "")
+            if subj and norm(subj) in offered:
+                rec = next((f for f in left if f.get("subject") == subj), None)
+                if rec is not None:
+                    left.remove(rec)
+                out.append(rec.get("hop") if rec else None)
+    return out
+
+
+def load(run_dir, conds, S, by_gold, keep=None):
     d = os.path.join(run_dir, "trainkb")
     sem = CR.load_scores(os.path.join(d, "semantic.jsonl"), "sem") or {}
     want, eps = set(conds), []
@@ -71,6 +103,8 @@ def load(run_dir, conds, S, by_gold):
                 continue
             e = json.loads(line)
             if e["condition"] not in want or "cat" not in e:
+                continue
+            if keep is not None and e["qid"] not in keep:
                 continue
             msgs = e.get("messages") or []
             acts = B.actions(e)
@@ -100,6 +134,7 @@ def load(run_dir, conds, S, by_gold):
                     kind = "other"
                 after.append((x.get("hop"), kind))
             e["_after"] = after
+            e["_sim"] = suggested_fills(acts, e.get("fills") or [])
             e.pop("messages", None)
             eps.append(e)
     return eps
@@ -126,14 +161,15 @@ def verdict(d_acc, d_calls):
     return "DISCUSS"
 
 
-def report(run_dir, conds, method, baseline, S, by_gold, weights):
+def report(run_dir, conds, method, baseline, S, by_gold, weights, rule="fixed", keep=None, opts=None):
     name = os.path.basename(run_dir.rstrip("/"))
-    eps = load(run_dir, conds, S, by_gold)
+    direction = rule == "direction"
+    eps = load(run_dir, conds, S, by_gold, keep)
     by = defaultdict(dict)                      # (cat, cond) -> {qid: episode}
     for e in eps:
         by[(e["cat"], e["condition"])][e["qid"]] = e
     model = Counter(e.get("model", "?") for e in eps).most_common(1)[0][0] if eps else "?"
-    L = [f"# Fill as a procedure — {name} ({model})\n"]
+    L = [f"# Held-out check of {method} — {name} ({model})\n" if direction else f"# Fill as a procedure — {name} ({model})\n"]
     ran = [c for c in conds if all(by.get((cat, c)) for cat in ALL_CATS)]
     partial = [c for c in conds if c not in ran and any(by.get((cat, c)) for cat in ALL_CATS)]
     out = {"name": name, "verdict": None}
@@ -141,6 +177,16 @@ def report(run_dir, conds, method, baseline, S, by_gold, weights):
         L.append(f"No comparison: condition {method if method not in ran else baseline} has no episodes in every "
                  f"category (conditions with episodes in all four: {', '.join(ran) or 'none'}).")
         return "\n".join(L) + "\n", out
+    if direction:
+        # the comparison of the rule is on the questions every core condition ran; a further condition (4,
+        # run only if time was left) joins only if it covers those questions, so it cannot shrink them
+        core = [c for c in (baseline, method, opts.proc_cond, opts.proc_base) if c in ran]
+        cc = {cat: set.intersection(*[set(by[(cat, c)]) for c in core]) for cat in ALL_CATS}
+        for c in [c for c in ran if c not in core]:
+            cover = min(len(cc[cat] & set(by[(cat, c)])) / max(1, len(cc[cat])) for cat in ALL_CATS)
+            if cover < 0.95:
+                ran.remove(c)
+                partial.append(f"{c} (covers {pct(cover)}% of the questions)")
     common = {cat: sorted(set.intersection(*[set(by[(cat, c)]) for c in ran])) for cat in ALL_CATS}
     if any(not common[cat] for cat in ALL_CATS):
         L.append("No comparison: the conditions share no question in " +
@@ -159,7 +205,10 @@ def report(run_dir, conds, method, baseline, S, by_gold, weights):
     def delta(c2, c1, f):
         return boot_whole({cat: [f(a) - f(b) for a, b in zip(rows[c2][cat], rows[c1][cat])] for cat in ALL_CATS}, w)
 
-    L.append("Train-only KB (no dev fact in it, nothing deleted). Same questions in every row: "
+    L.append(((f"Held-out questions only (the list in trainkb/{opts.heldout}, which the job ran; no pilot "
+               "question of any model). " if opts.heldout else "ALL questions (no --heldout list given). ")
+              if direction else "")
+             + "Train-only KB (no dev fact in it, nothing deleted). Same questions in every row: "
              + ", ".join(f"{cat} {len(common[cat])}" for cat in ALL_CATS) + " (the questions that have an episode "
              "under every condition listed). Whole KB: the categories weighted "
              + (", ".join(f"{cat} {pct(w[cat])}%" for cat in ALL_CATS) if weights else
@@ -187,6 +236,10 @@ def report(run_dir, conds, method, baseline, S, by_gold, weights):
     # ------------------------------------------------------------------ 2 differences
     pairs = [(method, baseline), (method, "2"), (method, "3"), (method, "4p"), (method, "4u"),
              ("4p", baseline), ("3", baseline), (baseline, "2")]
+    if direction:
+        pairs = [(method, baseline), (method, opts.proc_base), (method, opts.proc_cond),
+                 (opts.proc_cond, opts.proc_base), (opts.proc_cond, baseline), (opts.proc_base, baseline),
+                 ("4", method)]
     pairs = [p for i, p in enumerate(pairs) if p[0] in ran and p[1] in ran and p[0] != p[1] and p not in pairs[:i]]
     L.append("\n## 2. Differences on the same questions (pp or per question, 95% CI)\n")
     L.append("| contrast | Δ whole KB accuracy | Δ whole KB Search-R1 EM | Δ tool calls | Δ model calls | "
@@ -201,28 +254,61 @@ def report(run_dir, conds, method, baseline, S, by_gold, weights):
                  f"{ci_cell(delta(c2, c1, lambda e: e['_chars']), 1.0, 1)} | {per} |")
 
     # ------------------------------------------------------------------ criterion
-    d_acc = delta(method, baseline, acc)
-    d_calls = delta(method, baseline, lambda e: float(e["n_tool_calls"]))
-    a_pp = 100 * d_acc[0]
-    v = verdict(a_pp, d_calls[0])
-    if a_pp >= GO_ACC:
-        why = f"accuracy {a_pp:+.1f} pp reaches the GO line (+{GO_ACC:.1f})"
-    elif a_pp < STOP_ACC:
-        why = f"accuracy {a_pp:+.1f} pp is below the STOP line (+{STOP_ACC:.1f})"
+    if direction:
+        def cat_d(c2, c1, cat):
+            return 100 * mean(acc(a) - acc(b) for a, b in zip(rows[c2][cat], rows[c1][cat]))
+        d = {cat: cat_d(method, baseline, cat) for cat in ALL_CATS}
+        have_proc = opts.proc_cond in ran and opts.proc_base in ran
+        d_proc = delta(opts.proc_cond, opts.proc_base, acc) if have_proc else None
+        d_line = delta(method, opts.proc_cond, acc) if opts.proc_cond in ran else None
+        d_mb = delta(method, opts.proc_base, acc) if opts.proc_base in ran else None
+        d_acc = delta(method, baseline, acc)
+        d_calls = delta(method, baseline, lambda e: float(e["n_tool_calls"]))
+        L.append("\n## 3. The held-out rule, this model's part (the rule is applied across the models)\n")
+        L.append(f"| | " + " | ".join(ALL_CATS) + " | whole KB |")
+        L.append("|---|" + "---|" * (len(ALL_CATS) + 1))
+        L.append(f"| {method} − {baseline} (pp) | " + " | ".join(f"{d[cat]:+.1f}" for cat in ALL_CATS)
+                 + f" | {ci_cell(d_acc)} |")
+        if have_proc:
+            L.append(f"| {opts.proc_cond} − {opts.proc_base} (pp) | "
+                     + " | ".join(f"{cat_d(opts.proc_cond, opts.proc_base, cat):+.1f}" for cat in ALL_CATS)
+                     + f" | {ci_cell(d_proc)} |")
+        if d_line is not None:
+            L.append(f"| {method} − {opts.proc_cond}: what the sentence adds (pp) | "
+                     + " | ".join(f"{cat_d(method, opts.proc_cond, cat):+.1f}" for cat in ALL_CATS)
+                     + f" | {ci_cell(d_line)} |")
+        L.append(f"\nA counts the cells {', '.join(GAP_CATS)} of {method} − {baseline} that are above 0; B asks NP "
+                 f"≥ {opts.np_floor:+.1f} pp; C asks {opts.proc_cond} − {opts.proc_base} > 0 on the whole KB. "
+                 f"Tool calls {method} − {baseline}: {ci_cell(d_calls, 1.0, 2)} per question.")
+        flags = ([] if use_sem else ["accuracy is lenient, not the judge's score"]) + \
+                ([] if weights else ["the categories are weighted equally, not by how often they occur"])
+        out.update(verdict="see across models", d_cat=d, d_acc=d_acc, d_calls=d_calls, d_proc=d_proc,
+                   d_line=d_line, d_mb=d_mb, base=whole(baseline, acc), meth=whole(method, acc),
+                   n_cat={cat: len(common[cat]) for cat in ALL_CATS},
+                   n=sum(len(common[cat]) for cat in ALL_CATS), provisional=bool(flags), flags=flags)
     else:
-        why = f"accuracy {a_pp:+.1f} pp is between the STOP line (+{STOP_ACC:.1f}) and the GO line (+{GO_ACC:.1f})"
-    why += (f"; tool calls {d_calls[0]:+.2f} per question, "
-            + ("within" if d_calls[0] <= GO_CALLS else "ABOVE") + f" the limit (+{GO_CALLS:.2f})")
-    L.append("\n## 3. The criterion fixed before the first run\n")
-    L.append(f"{method} − {baseline}, whole KB, same questions: accuracy {ci_cell(d_acc)} pp, "
-             f"tool calls {ci_cell(d_calls, 1.0, 2)} per question.")
-    L.append(f"GO: accuracy ≥ +{GO_ACC:.1f} pp and tool calls ≤ +{GO_CALLS:.2f}. STOP: accuracy < +{STOP_ACC:.1f} pp. "
-             "DISCUSS: anything else. The rule reads the point estimates; the intervals are for the reader.")
-    flags = ([] if use_sem else ["accuracy is lenient, not the judge's score"]) + \
-            ([] if weights else ["the categories are weighted equally, not by how often they occur"])
-    L.append(f"\n**VERDICT ({name}): {v}** — {why}." + (f" Provisional: {'; '.join(flags)}." if flags else ""))
-    out.update(verdict=v, d_acc=d_acc, d_calls=d_calls, base=whole(baseline, acc), meth=whole(method, acc),
-               n=sum(len(common[cat]) for cat in ALL_CATS), provisional=bool(flags))
+        d_acc = delta(method, baseline, acc)
+        d_calls = delta(method, baseline, lambda e: float(e["n_tool_calls"]))
+        a_pp = 100 * d_acc[0]
+        v = verdict(a_pp, d_calls[0])
+        if a_pp >= GO_ACC:
+            why = f"accuracy {a_pp:+.1f} pp reaches the GO line (+{GO_ACC:.1f})"
+        elif a_pp < STOP_ACC:
+            why = f"accuracy {a_pp:+.1f} pp is below the STOP line (+{STOP_ACC:.1f})"
+        else:
+            why = f"accuracy {a_pp:+.1f} pp is between the STOP line (+{STOP_ACC:.1f}) and the GO line (+{GO_ACC:.1f})"
+        why += (f"; tool calls {d_calls[0]:+.2f} per question, "
+                + ("within" if d_calls[0] <= GO_CALLS else "ABOVE") + f" the limit (+{GO_CALLS:.2f})")
+        L.append("\n## 3. The criterion fixed before the first run\n")
+        L.append(f"{method} − {baseline}, whole KB, same questions: accuracy {ci_cell(d_acc)} pp, "
+                 f"tool calls {ci_cell(d_calls, 1.0, 2)} per question.")
+        L.append(f"GO: accuracy ≥ +{GO_ACC:.1f} pp and tool calls ≤ +{GO_CALLS:.2f}. STOP: accuracy < +{STOP_ACC:.1f} pp. "
+                 "DISCUSS: anything else. The rule reads the point estimates; the intervals are for the reader.")
+        flags = ([] if use_sem else ["accuracy is lenient, not the judge's score"]) + \
+                ([] if weights else ["the categories are weighted equally, not by how often they occur"])
+        L.append(f"\n**VERDICT ({name}): {v}** — {why}." + (f" Provisional: {'; '.join(flags)}." if flags else ""))
+        out.update(verdict=v, d_acc=d_acc, d_calls=d_calls, base=whole(baseline, acc), meth=whole(method, acc),
+                   n=sum(len(common[cat]) for cat in ALL_CATS), provisional=bool(flags))
 
     # ------------------------------------------------------------------ 4-7 inside kb_fill
     fill_conds = [c for c in ran if any(x.get("tool") == "kb_fill" for cat in ALL_CATS for e in rows[c][cat]
@@ -341,7 +427,81 @@ def report(run_dir, conds, method, baseline, S, by_gold, weights):
                 L.append(f"{title}: {len(hit)} kb_fill calls")
                 for x, e in hit[:3]:
                     L += tries_of(x, e)
+
+    # ------------------------------------------------------------------ 9 a name the KB offered
+    if direction:
+        tools = ("kb_fill", "find")
+        sim_conds = [c for c in ran if any(x.get("tool") in tools for cat in ALL_CATS for e in rows[c][cat]
+                                           for x in e.get("fills") or [])]
+        if sim_conds:
+            L.append("\n## 9. kb_fill / find on a name the KB offered under \"Similar names\"\n")
+            L.append("After a failed lookup the KB lists similar names. A call on one of them is about another entity "
+                     "unless that name happens to be the right one. \"About no chain fact\": the call matched "
+                     "neither fact of the question's chain.\n")
+            L.append("| cond | calls | on an offered name | of these, about no chain fact | questions with such a call |")
+            L.append("|---|---|---|---|---|")
+            for c in sim_conds:
+                xs = [e for cat in ALL_CATS for e in rows[c][cat]]
+                calls = sum(1 for e in xs for x in e.get("fills") or [] if x.get("tool") in tools)
+                sims = [h for e in xs for h in e["_sim"]]
+                L.append(f"| {c} | {calls} | {len(sims)}" + (f" ({pct(len(sims) / calls)}%)" if calls else "")
+                         + f" | {sum(h is None for h in sims)} | {pct(mean(bool(e['_sim']) for e in xs))}% |")
     return "\n".join(L) + "\n", out
+
+
+def direction_verdict(outs, opts):
+    """The held-out rule across the models (DESIGN.md section 12). outs: report() results with numbers."""
+    rows = [o for o in outs if o.get("d_cat")]
+    if not rows:
+        return "", None
+    cells = [(o["name"], cat, o["d_cat"][cat]) for o in rows for cat in GAP_CATS]
+    pos = sum(v > 0 for _, _, v in cells)
+    need_a = math.ceil(opts.gap_share * len(cells) - 1e-9)
+    a_ok = pos >= need_a
+    np_bad = [o["name"] for o in rows if o["d_cat"]["NP"] < opts.np_floor]
+    b_ok = not np_bad
+    proc = [o for o in rows if o.get("d_proc") is not None]
+    proc_pos = sum(o["d_proc"][0] > 0 for o in proc)
+    need_c = math.ceil(opts.proc_share * len(rows) - 1e-9)
+    c_ok = len(proc) == len(rows) and proc_pos >= need_c
+    v = "PASS" if a_ok and b_ok and c_ok else "FAIL"
+    m, b, pc, pb = opts.method, opts.baseline, opts.proc_cond, opts.proc_base
+    L = [f"# Held-out check of {m} — across models\n",
+         f"Held-out questions only (no pilot question of any model), within each model the same questions for every "
+         f"condition. Cells are {m} − {b} in pp; the last three columns are whole-KB differences with 95% CI.\n",
+         f"| model | questions NP / NA / NB / NN | {b} | {m} | NP | NA | NB | NN | {pc} − {pb} | {m} − {pc} (the sentence) | "
+         f"{m} − {pb} |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for o in rows:
+        L.append(f"| {o['name']} | {' / '.join(str(o['n_cat'][c]) for c in ALL_CATS)} | {pct(o['base'])} | "
+                 f"{pct(o['meth'])} | " + " | ".join(f"{o['d_cat'][c]:+.1f}" for c in ALL_CATS)
+                 + f" | {ci_cell(o['d_proc'])} | {ci_cell(o['d_line'])} | {ci_cell(o['d_mb'])} |")
+    L.append("")
+    L.append(f"- A: {m} − {b} above 0 in {pos} of {len(cells)} cells (model × {' / '.join(GAP_CATS)}); "
+             f"needs {need_a} -> {'pass' if a_ok else 'FAIL'}")
+    L.append(f"- B: NP at or above {opts.np_floor:+.1f} pp in every model -> "
+             + ("pass" if b_ok else f"FAIL ({', '.join(np_bad)})"))
+    L.append(f"- C: {pc} − {pb} above 0 on the whole KB in {proc_pos} of {len(rows)} models; needs {need_c}"
+             + ("" if len(proc) == len(rows) else f" ({len(rows) - len(proc)} model(s) without both conditions)")
+             + f" -> {'pass' if c_ok else 'FAIL'}")
+    if a_ok and c_ok:
+        what = (f"{m} beats the instruction ({b}) on held-out questions, and without the sentence the procedure "
+                f"({pc}) still beats the passages ({pb}): the gain is the procedure's")
+    elif a_ok:
+        what = (f"{m} beats the instruction ({b}), but without the sentence the procedure ({pc}) does not beat the "
+                f"passages ({pb}): what {m} adds over {pb} rests on \"Answer only from facts that are in the KB\"")
+    else:
+        what = f"{m} is not confirmed against the instruction ({b}) on held-out questions"
+    if not b_ok:
+        what += (f"; and it costs accuracy where nothing is missing (NP below {opts.np_floor:+.1f} pp in "
+                 f"{', '.join(np_bad)})")
+    left = [o["name"] for o in outs if not o.get("d_cat")]
+    if left:
+        L.append(f"- Not in the table (no comparison, see their pages): {', '.join(left)}")
+    flags = sorted({f for o in rows for f in o.get("flags") or []})
+    L.append(f"\n**VERDICT ({m}, held-out, {len(rows)} models): {v}** — {what}."
+             + (f" Provisional: {'; '.join(flags)}." if flags else ""))
+    return "\n".join(L) + "\n", v
 
 
 def main():
@@ -353,6 +513,15 @@ def main():
     ap.add_argument("--flashrag", default=os.path.join("data", "flashrag", "2wikimultihopqa", "dev.jsonl"))
     ap.add_argument("--trainkb-data-dir", default="data_wiki18_trainkb")
     ap.add_argument("--out", default=None, help="write every page and the cross-model table here")
+    ap.add_argument("--rule", choices=("fixed", "direction"), default="fixed",
+                    help="fixed: the pilot's GO / STOP / DISCUSS; direction: the held-out rule (scripts/verify4u.sh)")
+    ap.add_argument("--heldout", default=None, help="file in <run>/trainkb with the questions to keep (e.g. heldout_verify.json)")
+    ap.add_argument("--page-name", default="summary_fill.md", help="file name of each model's page in <run>/trainkb")
+    ap.add_argument("--gap-share", type=float, default=5 / 6)
+    ap.add_argument("--np-floor", type=float, default=-3.0)
+    ap.add_argument("--proc-share", type=float, default=0.75)
+    ap.add_argument("--proc-cond", default="4un")
+    ap.add_argument("--proc-base", default="4p")
     a = ap.parse_args()
     conds = [c.strip() for c in a.conds.split(",") if c.strip()]
     for c in (a.baseline, a.method):
@@ -362,21 +531,38 @@ def main():
     for r in a.runs:
         if r not in paths:
             print(f"[fill] no episodes in {r}/trainkb (skipped)")
+    keeps = {}
+    if a.heldout:
+        for r in list(paths):
+            hp = os.path.join(r, "trainkb", a.heldout)
+            if not os.path.exists(hp):
+                print(f"[fill] no {hp}: {r} left out (the held-out list is written by the job)")
+                paths.remove(r)
+                continue
+            with open(hp, encoding="utf-8") as f:
+                keeps[r] = set(json.load(f)["qids"])
     if not paths:
         raise SystemExit("no train-only-KB runs found")
     S, by_gold = T.load_gold(a.flashrag)
     weights = T.load_weights(a.trainkb_data_dir)
-    pages, rows = [], []
+    pages, rows, outs = [], [], []
     for r in paths:
-        md, o = report(r, conds, a.method, a.baseline, S, by_gold, weights)
-        with open(os.path.join(r, "trainkb", "summary_fill.md"), "w", encoding="utf-8") as f:
+        md, o = report(r, conds, a.method, a.baseline, S, by_gold, weights, rule=a.rule, keep=keeps.get(r), opts=a)
+        with open(os.path.join(r, "trainkb", a.page_name), "w", encoding="utf-8") as f:
             f.write(md)
         print(md)
         pages.append(md)
+        outs.append(o)
+        if a.rule == "direction":
+            continue
         if o["verdict"]:
             rows.append(f"| {o['name']} | {o['n']} | {pct(o['base'])} | {pct(o['meth'])} | {ci_cell(o['d_acc'])} | "
                         f"{ci_cell(o['d_calls'], 1.0, 2)} | {o['verdict']}{' (provisional)' if o['provisional'] else ''} |")
     table = ""
+    if a.rule == "direction":
+        table, _ = direction_verdict(outs, a)
+        if table:
+            print(table)
     if rows:
         table = "\n".join([
             f"# Fill as a procedure — across models ({a.method} against {a.baseline}, whole KB, same questions)\n",

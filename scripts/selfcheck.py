@@ -87,7 +87,7 @@ def main():
             check(f"condition {c}: the answer stage uses kb_lookup only",
                   all(set(e.get("ans_calls_detail", {})) <= {"kb_lookup"} for e in xs))
             check(f"condition {c}: the augment stage never answers", all(e.get("aug_end") != "answered" for e in xs))
-    for c in ("4", "4u"):
+    for c in ("4", "4u", "4un"):
         xs = by.get(c, [])
         if not xs:
             continue

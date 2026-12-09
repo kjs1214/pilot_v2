@@ -14,6 +14,12 @@ python scripts/run_trainkb.py --data-dir data_wiki18_trainkb --ref-data-dir data
     --out runs/qwen3-32b-w18/trainkb --model Qwen/Qwen3-32B --no-thinking --topk 3 --free-writes
 Other models: --pool-from runs/<main>-w18/trainkb/selection.jsonl reuses the main model's verdicts on
 which passages state the facts (one question pool and one judge for every model).
+
+Held-out runs (scripts/verify4u.sh): --existing-only uses the questions selected before and selects no new
+one; --exclude-qids FILE leaves out the questions listed there (the pilot questions); --require-cond 2r keeps
+the questions that have an episode under that condition already; --heldout-out FILE writes the list that is
+run (the report reads the same file); --plan-only stops after writing it (no model call). --deadline EPOCH
+starts no episode after that time: the rest is left for the same command to run later.
 """
 import argparse
 import dataclasses
@@ -131,6 +137,8 @@ def stage1(ws, ref_kb, llm, side, args):
         print(f"[select] {cat}: {len(cands)} candidates" + (" (pool of the reference run)" if args.pool else "")
               + f", {len(accepted)} already accepted", flush=True)
         t0, i = time.time(), 0
+        if args.existing_only:
+            todo = []                         # held-out runs: only questions that were selected before
         with ThreadPoolExecutor(args.workers) as pool:
             while len(accepted) < args.n and i < len(todo):
                 batch = todo[i:i + args.batch]
@@ -153,6 +161,41 @@ def stage1(ws, ref_kb, llm, side, args):
     return selected
 
 
+def heldout(args, selected):
+    """--exclude-qids / --require-cond: the questions of `selected` that are run; written to --heldout-out."""
+    if not (args.exclude_qids or args.require_cond or args.heldout_out):
+        return selected
+    excl = set()
+    if args.exclude_qids:
+        with open(args.exclude_qids, encoding="utf-8") as f:
+            obj = json.load(f)
+        excl = set(obj["qids"] if isinstance(obj, dict) else obj)
+    have = None
+    if args.require_cond:
+        have = {e["qid"] for e in read_jsonl(os.path.join(args.out, "episodes.jsonl"))
+                if e.get("condition") == args.require_cond}
+    out, by_cat = [], {}
+    for cat in args.cats:
+        xs = [s for s in selected if s["cat"] == cat]
+        a = [s for s in xs if s["qid"] not in excl]
+        b = [s for s in a if have is None or s["qid"] in have]
+        by_cat[cat] = len(b)
+        print(f"[heldout] {cat}: {len(xs)} selected, {len(xs) - len(a)} left out (pilot questions)"
+              + (f", {len(a) - len(b)} without a {args.require_cond} episode" if have is not None else "")
+              + f" -> {len(b)} questions", flush=True)
+        out += b
+    if args.heldout_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.heldout_out)), exist_ok=True)
+        with open(args.heldout_out, "w", encoding="utf-8") as f:
+            json.dump({"qids": [s["qid"] for s in out], "by_cat": by_cat, "n": args.n, "seed": args.seed,
+                       "exclude_qids": args.exclude_qids, "require_cond": args.require_cond}, f, indent=1)
+        print(f"[heldout] wrote {args.heldout_out} ({len(out)} questions)", flush=True)
+    return out
+
+
+SKIP = object()          # an episode not started because the time budget ran out
+
+
 def stage2(ws, ref_kb, llm, side, args, selected):
     path = os.path.join(args.out, "episodes.jsonl")
     done = {(r["key"], r["condition"]) for r in read_jsonl(path)}
@@ -165,6 +208,8 @@ def stage2(ws, ref_kb, llm, side, args, selected):
     print(f"[episodes] {len(jobs)} to run ({len(done)} already done)", flush=True)
 
     def run(job):
+        if args.deadline and time.time() > args.deadline:
+            return SKIP
         inst, c, sel = job
         row, st = side[inst.qid], sel["stated_pids"]
         gap, other = ("hop2", "hop1") if inst.fact_hop == 2 else ("hop1", "hop2")
@@ -185,14 +230,16 @@ def stage2(ws, ref_kb, llm, side, args, selected):
                  t1=list(inst.t1), t2=list(inst.t2))
         return r
 
-    t0, n, failed = time.time(), 0, 0
+    t0, n, failed, skipped = time.time(), 0, 0, 0
     with ThreadPoolExecutor(args.workers) as pool:
         futs = [pool.submit(safe, run, j) for j in jobs]
         buf = []
         for f in as_completed(futs):
             r = f.result()
             n += 1
-            if r is not None:
+            if r is SKIP:
+                skipped += 1
+            elif r is not None:
                 buf.append(r)
             else:
                 failed += 1
@@ -200,6 +247,12 @@ def stage2(ws, ref_kb, llm, side, args, selected):
                 write_jsonl(path, buf, mode="a")
                 buf = []
                 print(f"[episodes] {n}/{len(jobs)} ({time.time() - t0:.0f}s)", flush=True)
+    if buf:
+        write_jsonl(path, buf, mode="a")
+        print(f"[episodes] {n}/{len(jobs)} ({time.time() - t0:.0f}s)", flush=True)
+    if skipped:
+        print(f"[episodes] {skipped} of {len(jobs)} not started: the time budget ran out "
+              "(the same command runs them later)", flush=True)
     if failed:
         print(f"[episodes] {failed} of {len(jobs)} failed and were NOT recorded - rerun to retry them", flush=True)
         raise SystemExit(1)
@@ -234,6 +287,14 @@ def main():
                     help="selection.jsonl of the reference model's train-only-KB run: use only its "
                          "source-stated questions and reuse its verdicts")
     ap.add_argument("--oracle", action="store_true", help="scripted gold policy (smoke test)")
+    ap.add_argument("--existing-only", action="store_true", help="select no new question (held-out runs)")
+    ap.add_argument("--exclude-qids", default=None, help="JSON file with the qids that are left out")
+    ap.add_argument("--require-cond", default=None, help="keep the questions that have an episode under this condition")
+    ap.add_argument("--heldout-out", default=None, help="write the questions that are run to this JSON file")
+    ap.add_argument("--plan-only", action="store_true", help="stop after writing --heldout-out (no model call)")
+    ap.add_argument("--min-heldout", type=int, default=0,
+                    help="with --plan-only: exit code 3 if a category has fewer questions than this")
+    ap.add_argument("--deadline", type=float, default=0.0, help="unix time after which no episode is started")
     args = ap.parse_args()
     args.cats = [c.strip() for c in args.cats.split(",") if c.strip()]
     args.conds = parse_conds(args.conds)
@@ -268,6 +329,13 @@ def main():
           f"{len(ref_kb.triples):,} triples", flush=True)
     selected = stage1(ws, ref_kb, llm, side, args)
     print(f"[select] using {len(selected)} questions", flush=True)
+    selected = heldout(args, selected)
+    if args.plan_only:
+        low = [c for c in args.cats if sum(s["cat"] == c for s in selected) < args.min_heldout]
+        if low:
+            print(f"[heldout] fewer than {args.min_heldout} questions in {', '.join(low)}", flush=True)
+            raise SystemExit(3)
+        return
     stage2(ws, ref_kb, llm, side, args, selected)
 
 

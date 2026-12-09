@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.10"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); this version: adds 4 4u 4p and the fill prompt (others unchanged; scripts/fill.sh)
+PROMPT_VERSION = "v5.11"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); this version: adds 4un (others unchanged; scripts/verify4u.sh)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -195,6 +195,9 @@ for _c in ("2ka", "2ra"):
 # run fixes: the order search -> read -> check -> write -> back to the KB.
 #   4  : kb_lookup + kb_fill
 #   4u : 4 without the check of step 5 (the model's pick is added as it is); same prompts as 4
+#   4un: 4u without the last sentence of its rules ("Answer only from facts that are in the KB."), which 2r and
+#        4p do not have either (scripts/verify4u.sh). 4u - 4un is what that sentence adds; 4un - 4p is the
+#        procedure against the passages with no rule between them but the ones the tools themselves need.
 #   4p : steps 1-3 only: the same searches, the passages handed back as they are (tool "find", plus read),
 #        with the sentence of 2r in the rules. 4 - 4p is "a KB line" against "passages" at equal searches;
 #        4p - 2r is the searches built from the named gap against the agent's own queries.
@@ -202,6 +205,7 @@ for _c in ("2ka", "2ra"):
 CONDITIONS.update({
     "4":  dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=True),
     "4u": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=False),
+    "4un": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=False),
     "4p": dict(search=True,  add=None,   gap=False, hint=False, full_kb=False, fill="passages"),
 })
 TOOL_DOCS["kb_fill"] = ('kb_fill: look for one missing fact in Wikipedia passages and add it to the KB. Give the '
@@ -225,6 +229,9 @@ _FILL = ("The KB may be incomplete. Look up the KB first. If it lacks a fact you
          "after you have tried. Answer only from facts that are in the KB.")
 RULES["4"] = _FILL
 RULES["4u"] = _FILL
+_KB_ONLY = " Answer only from facts that are in the KB."
+assert _FILL.endswith(_KB_ONLY)
+RULES["4un"] = _FILL[:-len(_KB_ONLY)]
 RULES["4p"] = ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, or does not know the "
                "entity at all, call find with the subject and the relation of that fact. If the passages do not give "
                "you what you need, call find again, read a passage in full, or try another name for the subject; "

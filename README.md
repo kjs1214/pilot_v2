@@ -157,6 +157,7 @@ KB가 문항을 잘못 이끌 수 있는 경우는 뺀다(질문의 이름이 �
 | `4` | `kb_lookup`, `kb_fill` | 절차 전체 |
 | `4u` | `4`와 같음(지시문도 같음) | 순서 5의 확인만 뺀 것. 확인이 막는 것과 치르는 값 |
 | `4p` | `kb_lookup`, `find`, `read` | 순서 1~3만. 같은 검색을 하되 문단을 그대로 돌려준다(지시는 `2r`의 문장 포함). `4 − 4p`는 같은 검색에서 "KB 한 줄" 대 "문단", `4p − 2r`은 빈칸 이름으로 만든 검색어 대 에이전트가 쓴 검색어 |
+| `4un` | `4u`와 같음 | `4u`의 지시문에서 마지막 문장 "Answer only from facts that are in the KB."만 뺀 것(v5.11). `2r`·`4p`에는 없는 문장이라, `4un − 4p`가 지시문 차이 없이 "절차 대 문단"이고 `4u − 4un`이 그 문장의 몫이다 |
 
 `kb_fill` 안의 검색은 한 번에 도구 호출 한 번으로 센다(세 번 검색하면 3). 그래서 도구 한도 15번과 "문항당 도구 호출"은
 다른 조건과 같은 단위다. 모델 호출 수(에이전트 턴 + 순서 4 + 순서 5의 판정)와 프롬프트 글자 수는 따로 적는다.
@@ -208,6 +209,7 @@ bash scripts/cause.sh        # 원인 가르기: 0f 0h 2f 2k 2a (같은 문항) 
 bash scripts/extend.sh       # 통제 0p + 안 돌린 모델의 원인 조건, train만으로 만든 KB → summary_trainkb.md
 bash scripts/control.sh      # "돌아가라"의 통제: 2s 2r2 2k2 2n 0n, train-only KB의 2s, 두 번째 판정 모델
 bash scripts/fill.sh         # 부족한 사실을 절차로 채우기: train-only KB에서 1 3 G 4p 4u 4 → summary_fill.md
+bash scripts/verify4u.sh     # 4u 확인: 파일럿에 안 쓴 문항, 네 모델 × 4u 4un 4p (+시간이 남으면 4) → verify4u_summary.md
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.

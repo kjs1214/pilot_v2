@@ -11,6 +11,7 @@
 #   repeat  Noise floor. Condition 2 once more on the first N_REP (100) pilot questions.
 #   trainkb Episodes on the KB built from the 2Wiki train split only (DATA_DIR = the data dir made by
 #           scripts/prepare_trainkb.py, REF_DATA = the data dir of the main runs). See scripts/extend.sh.
+#           TRAINKB_EXTRA="..." is passed on to scripts/run_trainkb.py as it is (scripts/verify4u.sh).
 #   report  Re-run the analysis (adds the noise floor table if repeat exists).
 #
 # Dev questions are never reused: mini/pilot exclude runs/<TAG>/dev/selection.jsonl automatically.
@@ -104,7 +105,7 @@ case "$PHASE" in
     rm -rf "$RUNS_DIR/_oracle"
     "$PY" scripts/run_pilot.py --data-dir "$DATA_DIR" --out "$RUNS_DIR/_oracle" --oracle \
       --n "${N_ORACLE:-30}" --rmodes R+,R- --workers 4 --batch 32 --save-messages \
-      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s0v,s1,s2,4,4u,4p > "$LOG_DIR/oracle_run.log" 2>&1 \
+      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s0v,s1,s2,4,4u,4un,4p > "$LOG_DIR/oracle_run.log" 2>&1 \
       || { tail -n 30 "$LOG_DIR/oracle_run.log"; exit 1; }
     "$PY" scripts/analyze.py "$RUNS_DIR/_oracle" > /dev/null
     "$PY" scripts/selfcheck.py "$RUNS_DIR/_oracle" --data-dir "$DATA_DIR"
@@ -157,7 +158,7 @@ case "$PHASE" in
       --out "$RUN/trainkb" --model "$SERVED_NAME" --base-url "http://localhost:$PORT/v1" --n "$N" --seed "$SEED" \
       --workers "$WORKERS" --save-messages --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" \
       ${FREE_WRITES:+--free-writes} ${TRAINKB_CATS:+--cats "$TRAINKB_CATS"} ${TRAINKB_CONDS:+--conds "$TRAINKB_CONDS"} \
-      ${think[@]+"${think[@]}"} ${pool[@]+"${pool[@]}"}
+      ${think[@]+"${think[@]}"} ${pool[@]+"${pool[@]}"} ${TRAINKB_EXTRA:-}
     echo "[$(ts)] finished $RUN/trainkb in $(( SECONDS - t0 ))s"
     ;;
   rescore)   # RESCORE_DIRS="runs/a/pilot runs/b/pilot ...": semantic scores from this model as the one judge

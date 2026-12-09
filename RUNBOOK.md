@@ -567,3 +567,40 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 
 CPU에서 흐름만 점검: `MOCK_LLM=1 FILL_N=20 bash scripts/fill.sh`(가짜 모델은 정답 사슬을 읽으므로 숫자와 판정에 뜻은 없다).
 `bash scripts/run_all.sh oracle`의 점검 목록에도 `4`·`4u`·`4p`가 들어 있다.
+
+### 4u 확인: `scripts/verify4u.sh` (프롬프트 v5.11)
+
+파일럿(`fill.sh`)에서 고른 `4u`를 **파일럿에 쓰지 않은 문항**에서 확인한다. 조건 `4un`을 더한다(앞선 조건의 지시문은 그대로).
+`remind.sh`와 `fill.sh`가 끝나 있어야 한다. 끝난 에피소드는 건너뛴다. **다른 Job과 동시에 돌리지 않는다.** 판정 규칙은 돌리기 전에
+`DESIGN.md` 12절에 적는다.
+
+- **문항:** 모델마다 train-only KB 선택의 갈래별 앞 300문항(`2`·`2r`·`2ra`가 돈 문항)에서, **어느 모델에서든** 파일럿에서
+  `4`·`4u`·`4p`가 돈 문항을 빼고, `2r` 에피소드가 없는 문항도 뺀 나머지. 파일럿 문항 목록은 첫 실행 때 한 번만 만들어
+  `runs/verify4u/pilot_qids.json`에 두고, 다시 돌릴 때는 그 파일을 읽는다(이 Job이 만든 에피소드가 파일럿으로 잘못 세지지 않게).
+  이 파일은 지우지 않는다. 모델마다 실제로 돌린 문항은 `runs/<모델>-w18/trainkb/heldout_verify.json`에 남고, 보고서는 이 파일만 읽는다.
+- **조건:** 네 모델(Qwen3-32B, Qwen3-14B, Qwen2.5-32B-Instruct, phi-4) × `4u`·`4un`·`4p`. 시간이 남으면 Qwen3-32B·14B의 `4`.
+- **시간 한도:** `VERIFY_BUDGET_MIN`(330분). 시작 후 315분이 지나면 새 에피소드를 시작하지 않고, 채점과 보고서는 반드시 돈다.
+  못 돈 것은 같은 명령으로 이어 돌린다. `4`는 남은 시간이 예상치(32B 35분, 14B 25분)보다 적으면 시작하지 않는다.
+- **단계:** 0 파일럿 문항(한 번만)·모델별 문항 목록과 `2r` 확인(모델 호출 없음, 갈래마다 `MIN_HELDOUT`(100)문항이 안 되면 그 모델은 건너뜀)
+  → 1 검색 서버 → 2 모델별 에피소드(주 모델부터) → 3 시간이 남으면 `4` → 4 의미 채점 → 대화 3개와 보고서.
+- **예상:** 4시간 반 안팎(로그 기준 4시간 20분 + 컨테이너 시작). 크레딧은 시간당 1.85로 잡아 8 안팎. 끝에 이 스크립트가 쓴 시간과
+  크레딧 어림이 찍힌다(컨테이너 시작 시간은 빠짐).
+
+VESSL Job(설정은 앞과 같다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/verify4u.sh'
+```
+
+로그 끝의 `runs/verify4u_summary.md`부터 읽는다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| 맨 위 표와 `VERDICT` | 모델마다 갈래별 `4u − 2r`, `4un − 4p`(KB 전체), `4u − 4un`(그 문장의 몫), `4u − 4p`. 규칙 A·B·C의 통과 여부와 판정이 찍힌다. `Provisional`이 붙으면 의미 채점이 덜 된 것이니 채점을 마치고 다시 본다 |
+| 해석 | A와 C 통과: 절차가 지시문(`2r`)과 문단(`4p`)을 둘 다 이김. A만 통과: `4u`가 `2r`은 이기지만, 그 문장 없이는 절차가 문단을 못 이김(이득이 그 문장에 기댐). A 실패: 확인 안 됨 |
+| 모델별 쪽 6절 | Qwen2.5·phi-4는 읽기 형식(`<found>`)을 처음 쓴다. "reply without a <found> tag"가 높으면 그 모델의 숫자는 형식 문제부터 본다 |
+| 모델별 쪽 9절 | KB가 "Similar names"로 보여 준 다른 이름으로 `kb_fill`을 부른 횟수와, 그중 질문의 사슬과 상관없는 호출 수(논문의 한계에 쓴다) |
+| `STAGES` | 건너뛴 모델·단계(`SKIPPED`)와 그 이유 |
+
+설정: `VERIFY_BUDGET_MIN`, `OTHER_MODELS`, `EXTRA_MODELS`·`EXTRA_CONDS`(빈 값이면 `4`를 안 돌림), `MIN_HELDOUT`, `REPORT_ONLY=1`(보고서만 다시),
+`NO_SHOW=1`(대화 생략). CPU에서 흐름만 점검: `fill.sh`를 가짜 모델로 돌린 뒤 `MOCK_LLM=1 VERIFY_N=40 MIN_HELDOUT=5 bash scripts/verify4u.sh`.
