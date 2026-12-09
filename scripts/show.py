@@ -62,6 +62,10 @@ def main():
         for w in e["writes"]:
             print(f"  write: {w['subject']} | {w['relation']} | {w['object']}  "
                   f"accepted={w['accepted']} on_gap={w.get('on_gap')} correct={w.get('correct')} {w.get('message', '')}")
+        for f in e.get("fills") or []:
+            tries = "; ".join(f"{t['query']!r} -> {t['verdict']}" for t in f["tries"])
+            print(f"  {f.get('tool', 'fill')}: {f['subject']} | {f['relation']} | ?  -> {f['result']}"
+                  + (f" {f['object']!r}" if f.get("object") else "") + (f"   [{tries}]" if tries else ""))
         for n in e.get("notes") or []:
             print(f"  note: {n['text'][:110]}  accepted={n['accepted']} {n.get('message', '')}")
         if e.get("messages"):

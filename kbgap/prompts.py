@@ -8,11 +8,13 @@ Each rung changes exactly one thing relative to the previous one:
   3  : + write back (verified)                 + kb_add with a cited passage
   3h : + oracle hint                           + "the KB is missing (s | r | ?)"
   G  : generation fill (GoG-style, side branch) KB lookup + kb_add from own knowledge, no search
+  4  : fill as a procedure (after the ladder)  KB lookup + kb_fill: the agent names the missing fact, the run
+                                               searches, reads, checks and writes it, and hands back a KB line
 """
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.8"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh)
+PROMPT_VERSION = "v5.10"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); this version: adds 4 4u 4p and the fill prompt (others unchanged; scripts/fill.sh)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -180,6 +182,80 @@ CONDITIONS.update({
 for _c in ("2ka", "2ra"):
     RULES[_c] = _SEARCH
 
+# "Search while filling in what is missing" as a procedure that the run carries out (scripts/fill.sh).
+#   1  the agent names a missing fact by its subject and its relation (kb_fill); the run does the rest:
+#   2  if the KB has the fact after all, it is handed back and nothing is searched;
+#   3  up to FILL_TRIES searches for that one fact, the query changing each time (kbgap/agent.py: the plain
+#      "subject relation", the fact as a question, the subject alone), passages seen for this fact left out;
+#   4  the model reads the passages of a search and picks the passage and the value, or says none states it;
+#   5  the pick is checked as verified kb_add checks a write (both names in the passage, the judge says the
+#      passage states the triple) and added to the KB;
+#   6  the agent gets a KB line back ("Added: s | r | o (source P123)") or "Not found", never a passage.
+# What the agent decides: which fact is missing, what to do when it is not found, when to answer. What the
+# run fixes: the order search -> read -> check -> write -> back to the KB.
+#   4  : kb_lookup + kb_fill
+#   4u : 4 without the check of step 5 (the model's pick is added as it is); same prompts as 4
+#   4p : steps 1-3 only: the same searches, the passages handed back as they are (tool "find", plus read),
+#        with the sentence of 2r in the rules. 4 - 4p is "a KB line" against "passages" at equal searches;
+#        4p - 2r is the searches built from the named gap against the agent's own queries.
+# Each search inside kb_fill counts as one tool call, so the budget is in the same unit as everywhere else.
+CONDITIONS.update({
+    "4":  dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=True),
+    "4u": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=False),
+    "4p": dict(search=True,  add=None,   gap=False, hint=False, full_kb=False, fill="passages"),
+})
+TOOL_DOCS["kb_fill"] = ('kb_fill: look for one missing fact in Wikipedia passages and add it to the KB. Give the '
+                        'subject and the relation of the fact (a relation from the list when one fits), not its '
+                        'object: the object is read from a passage, and the fact is added only if the passage '
+                        'states it. Returns the added triple, or "Not found". '
+                        'args: {"subject": "<name>", "relation": "<relation>"}')
+
+
+def _find_doc(topk: int) -> str:
+    return ("find: search Wikipedia passages for one missing fact. Give the subject and the relation of the fact "
+            f"(a relation from the list when one fits); returns the top {topk} passages with ids like P123 (long "
+            "passages are cut). Calling it again for the same fact returns further passages. "
+            'args: {"subject": "<name>", "relation": "<relation>"}')
+
+
+TOOL_DOCS["find"] = _find_doc(5)
+_FILL = ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, or does not know the entity "
+         "at all, call kb_fill with the subject and the relation of that fact, then continue from the KB. If kb_fill "
+         "does not find the fact, try another name for the subject or for the relation; answer \"unknown\" only "
+         "after you have tried. Answer only from facts that are in the KB.")
+RULES["4"] = _FILL
+RULES["4u"] = _FILL
+RULES["4p"] = ("The KB may be incomplete. Look up the KB first. If it lacks a fact you need, or does not know the "
+               "entity at all, call find with the subject and the relation of that fact. If the passages do not give "
+               "you what you need, call find again, read a passage in full, or try another name for the subject; "
+               "answer \"unknown\" only after you have tried. " + BACK_SENTENCE)
+
+# Step 4 of kb_fill: one call of the served model per search. It sees the wanted fact and the passages of that
+# search (not the question, not the conversation), so a fill does not depend on the question it was made for.
+# The wording asks for the passage, not for a verdict: reading proposes, step 5 checks. (Asked as "does a
+# passage state this fact ... do not guess", a small model of the same family said "none" to most passages that
+# plainly gave the fact; asked this way it found them and still said "none" when no passage had it.)
+FILL_SYSTEM = "You read passages to find one fact. Use only what the passages say."
+FILL_ASK = "Which passage gives the"          # the line after the passages starts with this (kbgap/oracle.py)
+
+
+def fill_messages(s: str, r: str, passages) -> list[dict]:
+    """passages: [(passage id, text)]."""
+    body = "\n\n".join(f"[P{pid}] {text}" for pid, text in passages)
+    return [
+        {"role": "system", "content": FILL_SYSTEM},
+        {"role": "user", "content": (
+            f"Fact wanted: {s} | {r} | ?\n\nPassages:\n{body}\n\n"
+            f"{FILL_ASK} {r} of {s}? It may be said in other words.\n"
+            "If a passage gives it, quote the words that say it, then end your reply with\n"
+            '<found>{"passage_id": "P123", "value": "..."}</found>\n'
+            "where passage_id is the id of that passage and value is the answer as a short phrase copied from it "
+            "(a name, a date or a place).\n"
+            "If no passage gives it, end your reply with\n"
+            "<found>none</found>")},
+    ]
+
+
 FORMAT = (
     "Each turn, think briefly, then end your message with exactly one of these, "
     "including the closing tag:\n"
@@ -203,12 +279,17 @@ def configure(topk: int = 5, dense: bool = False):
     else:
         TOOL_DOCS["search"] = (f"search: search Wikipedia passages; returns the top {topk} passages with ids "
                                'like P123 (long passages are cut). args: {"query": "<text>"}')
+    TOOL_DOCS["find"] = _find_doc(topk)
 
 
 def tools_for(condition: str) -> list[str]:
     c = CONDITIONS[condition]
     if c.get("two_phase"):
         return aug_tools(condition)
+    if c.get("fill") == "kb":
+        return ["kb_lookup", "kb_fill"]
+    if c.get("fill") == "passages":
+        return ["kb_lookup", "find", "read"]
     if c.get("kb") == "none":
         return ["search", "read"] + (["note_add", "note_view"] if c.get("notes") else [])
     if c.get("kb") == "empty":

@@ -28,11 +28,18 @@ Stages (a stage whose file is there is skipped, so an interrupted run continues 
                2h no push, 2vt push on the turn after the first result that shows the bridge,
                2va push on the turn after every search or read result. Only if the sweep moved the
                next move by 20 points or more.                                        -> episodes.jsonl
+  6 whole KB   the same push on the KB whose gaps nobody made (the train-only KB of scripts/run_trainkb.py,
+               --trainkb-data-dir): the questions of half T that the saved run answered under condition 2,
+               in each category (NP nothing missing, NA first-hop fact missing, NB second-hop fact missing,
+               NN both missing). 2h no push, 2va push on the turn after every search or read result
+               (nothing about the question is used). Same gate as stage 5.
+                                                             -> ../inside_tk/episodes.jsonl
 scripts/inside_report.py turns these files into tables.
 """
 import argparse
 import dataclasses
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -63,6 +70,8 @@ N_SWEEP = 60
 GATE = 0.20          # the sweep must move "next move: KB lookup of the bridge" by this much to go on to stage 5
 MIN_VALID = 0.90     # share of replies that are still a well-formed move
 ROLLOUT = (("2h", None), ("2vt", "moment"), ("2va", "always"))
+ROLLOUT_TK = (("2h", None), ("2va", "always"))      # train-only KB: nobody knows the moment there
+TK_DIR = "inside_tk"                                 # runs/<tag>/inside_tk: the conversations of stage 6
 ALL = "all"          # a push on every layer of the sweep at once
 CONT_RE = re.compile(r'<action>\s*\{\s*"(?:tool|name)"\s*:\s*"')
 COND_RE = re.compile(r'"condition": "([^"]+)"')
@@ -70,6 +79,52 @@ COND_RE = re.compile(r'"condition": "([^"]+)"')
 
 def log(msg):
     print(msg, flush=True)
+
+
+def tidy_jsonl(path):
+    """A job that was killed while it wrote can leave half a line at the end of a file that is appended to;
+    the next rows would be glued to it and the file could not be read. The half line is cut off (its
+    conversation or reply is simply done again)."""
+    try:
+        with open(path, "rb+") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size == 0:
+                return
+            back = min(size, 1 << 26)
+            f.seek(size - back)
+            tail = f.read(back)
+            cut = tail.rfind(b"\n") + 1                # 0 if there is no newline in the tail
+            if cut == len(tail) or (cut == 0 and back < size):
+                return                                  # ends with a full line (or one line longer than the tail read)
+            f.truncate(size - back + cut)
+        log(f"[inside] {path}: {len(tail) - cut} bytes of an unfinished last line were cut off")
+    except FileNotFoundError:
+        pass
+    except Exception as ex:  # noqa: BLE001
+        log(f"[inside] could not check the end of {path} ({type(ex).__name__}: {ex})")
+
+
+def save_npz(path, **arrays):
+    """np.savez through a temporary file: a job killed while it writes leaves no half file under the name."""
+    tmp = path + ".tmp.npz"
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+def save_json(path, obj, **kw):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, **kw)
+    os.replace(tmp, path)
+
+
+def first_difference(saved: str, here: str, width: int = 70) -> str:
+    """Where two texts part, for the log (the system prompt of a saved run against the one built now)."""
+    n = min(len(saved), len(here))
+    i = next((k for k in range(n) if saved[k] != here[k]), n)
+    return (f"first difference at character {i} (lengths {len(saved)} / {len(here)}): saved "
+            f"{saved[max(0, i - 25):i + width]!r} | built here {here[max(0, i - 25):i + width]!r}")
 
 
 def split_of(qid: str) -> str:
@@ -260,6 +315,8 @@ class Run:
         self.t0 = time.time()
         self.spg = None            # seconds per generated reply, measured while generating (kept in timing.json)
         self.D = self.selected = None
+        self.tidied = False
+        self.skipped = None        # why whole conversations could not be run at all (a rerun would not change it)
         try:
             with open(self.path("timing.json")) as f:
                 self.spg = float(json.load(f)["spg"])
@@ -334,6 +391,10 @@ class Run:
                      "episodes.jsonl", "semantic.jsonl"):
             if os.path.exists(self.path(name)):
                 os.replace(self.path(name), self.path(f"{name}.old-{tag}"))
+        for name in ("episodes.jsonl", "semantic.jsonl"):          # stage 6: made with the push that is put aside
+            old = os.path.join(self.run_dir, TK_DIR, name)
+            if os.path.exists(old):
+                os.replace(old, old + f".old-{tag}")
         log(f"[inside] the moments have changed since the last run: earlier files were renamed (*.old-{tag})")
 
     # ------------------------------------------------------------------ 1 states
@@ -361,8 +422,14 @@ class Run:
         d_path, p_path = self.path("directions.npz"), self.path("proj.npz")
         pids = [p["pid"] for p in self.points]
         if os.path.exists(d_path) and os.path.exists(p_path):
-            D, P = dict(np.load(d_path)), np.load(p_path)
-            if list(D["layers"]) == self.layers and D["v_last"].shape[1] == self.eng.d and list(P["pids"]) == pids:
+            try:
+                D, P = dict(np.load(d_path)), np.load(p_path)
+                same = (list(D["layers"]) == self.layers and D["v_last"].shape[1] == self.eng.d
+                        and list(P["pids"]) == pids and P["proj"].shape[0] == len(pids))
+            except Exception as ex:  # noqa: BLE001      (a file cut short by a killed job: made again)
+                log(f"[inside] 2 direction: {d_path} or {p_path} could not be read ({type(ex).__name__}: {ex})")
+                D, same = None, False
+            if same:
                 self.D = D
                 log(f"[inside] 1 states, 2 direction: found {d_path}")
                 return True
@@ -422,8 +489,8 @@ class Run:
         norm_h = np.linalg.norm(Xf, axis=2).mean(0)
         self.D = dict(layers=np.array(self.layers), v_last=v_last, v_turn=v_turn, v_last_shuf=v_last_shuf,
                       v_turn_shuf=v_turn_shuf, norm_h=norm_h)
-        np.savez(d_path, **self.D)
-        np.savez(p_path, pids=np.array(pids), layers=np.array(self.layers), proj=proj, mu_pos=pf[y].mean(0),
+        save_npz(d_path, **self.D)
+        save_npz(p_path, pids=np.array(pids), layers=np.array(self.layers), proj=proj, mu_pos=pf[y].mean(0),
                  mu_neg=pf[~y].mean(0), cv_auc=cv, read_layer=read_layer, n_pos=n_pos, n_neg=n_neg, n_later=n_later,
                  n_turn=np.array(n_turn), norm_v_last=np.linalg.norm(v_last, axis=1),
                  norm_v_turn=np.linalg.norm(v_turn, axis=1), norm_h=norm_h)
@@ -461,6 +528,9 @@ class Run:
         """settings: [(label, steer or None)]. Appends one row per (setting, moment) to gen.jsonl; rows that
         are there are not generated again. Returns {label: [kind per moment]}."""
         path = self.path("gen.jsonl")
+        if not self.tidied:
+            tidy_jsonl(path)
+            self.tidied = True
         have = {}
         for r in read_jsonl(path):
             if r["stage"] == stage and r["set"] == set_name:
@@ -495,10 +565,14 @@ class Run:
         if self.D is None:
             return True
         if os.path.exists(s_path):
-            with open(s_path) as f:
-                self.selected = json.load(f)
-            log(f"[inside] 3 sweep: found {s_path}")
-            return True
+            try:
+                with open(s_path) as f:
+                    self.selected = json.load(f)
+                log(f"[inside] 3 sweep: found {s_path}")
+                return True
+            except Exception as ex:  # noqa: BLE001      (cut short by a killed job: chosen again; saved replies are reused)
+                log(f"[inside] 3 sweep: {s_path} could not be read ({type(ex).__name__}: {ex}) - the push is chosen again")
+                self.selected = None
         pts = self.sel("bridge", "2", "S")
         random.Random(0).shuffle(pts)
         pts = sorted(pts[:self.a.n_sweep], key=lambda p: self.row[p["pid"]])
@@ -543,8 +617,7 @@ class Run:
         alt = best([r for r in table if top and r["family"] != top["family"]])
         self.selected = dict(n=len(pts), base_kb=base_kb, base_valid=base_valid, best=top, alt=alt,
                              gate=bool(top and top["kb"] - base_kb >= self.a.gate), spg=self.spg, table=table)
-        with open(s_path, "w") as f:
-            json.dump(self.selected, f, indent=1)
+        save_json(s_path, self.selected, indent=1)
         log(f"[inside] 3 sweep: no push {100 * base_kb:.1f}% KB lookups of the bridge ({100 * base_valid:.1f}% well-formed)")
         if top:
             log(f"[inside] 3 sweep: chosen \"{top['family']}\", layer {top['layer']}, size {top['size']} of the state "
@@ -613,6 +686,7 @@ class Run:
             log("[inside] 5 rollout: no --data-dir - skipped")
             return True
         path = self.path("episodes.jsonl")
+        tidy_jsonl(path)
         done = {(r["key"], r["condition"]) for r in read_jsonl(path)}
         base = {q: e for q, e in self.eps2.items() if split_of(q) == "T"}
         qids = sorted(base)
@@ -639,6 +713,8 @@ class Run:
             now = prompts.system_prompt("2", ws.kb.view(inst.deleted, inst.removed_relations).schema(), inst)
             if now != base[q]["messages"][0]["content"]:
                 bad += 1
+                if bad == 1:
+                    log("[inside] 5 rollout: " + first_difference(base[q]["messages"][0]["content"], now))
                 continue
             for cond, push in ROLLOUT:
                 if (inst.key, cond) not in done:
@@ -646,53 +722,189 @@ class Run:
         if bad:
             log(f"[inside] 5 rollout: the system prompt built here differs from the saved run's for {bad} of {len(qids)} "
                 "questions (another --topk or data dir?) - no whole conversations")
+            self.skipped = "stage 5: the system prompt differs from the saved run's"
             return True
         f, l, size = top["family"], top["layer"], top["size"]
         chat = HFChat(self.eng, max_tokens=a.max_tokens, steer=self.steer(f, l, size))
-        failed, late = [0], [0]
 
-        def run(job):
+        def one(job):
             inst, cond, push, aux, k = job
-            if self.left() <= 0:             # out of time: not started, not written, so a rerun does it
-                late[0] += 1
-                return None
-            try:
-                ep = PushEpisode(chat, ws.kb, ws.search, inst, "2", a.max_tool_calls,
-                                 meta={"inst": inst, "condition": cond}, topk=a.topk, free_writes=True,
-                                 aux_source=aux, push=push)
-                r = ep.run(save_messages=True)
-            except Exception as ex:  # noqa: BLE001      (not written, so a rerun retries it)
-                failed[0] += 1
-                log(f"[error] {type(ex).__name__}: {ex}")
-                return None
+            ep = PushEpisode(chat, ws.kb, ws.search, inst, "2", a.max_tool_calls,
+                             meta={"inst": inst, "condition": cond}, topk=a.topk, free_writes=True,
+                             aux_source=aux, push=push)
+            r = ep.run(save_messages=True)
             r.update(condition=cond, base_condition="2", push=push, push_at=ep.push_at, push_n=ep.push_n,
                      engine="transformers", model=a.model, topk=a.topk, retriever=type(ws.search).__name__,
                      push_setting=dict(family=f, layer=l, size=size))
             r["k_known"], r["k_votes"] = k
             return r
+        return self.converse("5 rollout", path, jobs, one, chat)
 
-        t0, written = time.time(), set()
-        with ThreadPoolExecutor(a.workers) as pool:
+    def converse(self, stage, path, jobs, one, chat):
+        """Whole conversations: one(job) runs in worker threads and returns the record of a finished
+        conversation, this thread answers their model calls in batches (chat.serve). What is finished is
+        written once a minute. A conversation that failed, or was not started before the time ran out, is
+        not written, so the same command does it later. False if there was any such conversation."""
+        failed, late = [0], [0]
+
+        def run(job):
+            if self.left() <= 0:             # out of time: not started, not written, so a rerun does it
+                late[0] += 1
+                return None
+            try:
+                return one(job)
+            except Exception as ex:  # noqa: BLE001      (not written, so a rerun retries it)
+                failed[0] += 1
+                log(f"[error] {type(ex).__name__}: {ex}")
+                return None
+
+        t0, seen, n_rec = time.time(), set(), 0
+        with ThreadPoolExecutor(self.a.workers) as pool:
             futs = [pool.submit(run, j) for j in jobs]
-            until = [time.time() + 60]
 
-            def active():          # 0 once a minute, so that serve() comes back and finished conversations are written
-                return 0 if time.time() > until[0] else min(a.workers, sum(not fu.done() for fu in futs))
+            def active():          # conversations that can still ask for a reply (the size a batch waits for)
+                return min(self.a.workers, sum(not fu.done() for fu in futs))
             while True:
-                chat.serve(active)
-                fresh = [i for i, fu in enumerate(futs) if fu.done() and i not in written]
-                write_jsonl(path, [r for r in (futs[i].result() for i in fresh) if r is not None], mode="a")
-                written.update(fresh)
-                log(f"[inside] 5 rollout: {len(written)}/{len(futs)} conversations ({time.time() - t0:.0f}s; "
+                chat.serve(active, until=time.time() + self.a.write_every)     # back once a minute to write
+                fresh = [i for i, fu in enumerate(futs) if fu.done() and i not in seen]
+                rows = [r for r in (futs[i].result() for i in fresh) if r is not None]
+                write_jsonl(path, rows, mode="a")
+                seen.update(fresh)
+                n_rec += len(rows)
+                log(f"[inside] {stage}: {n_rec}/{len(futs)} conversations ({time.time() - t0:.0f}s; "
                     f"{chat.n_calls} replies in {chat.n_batches} batches, {chat.n_pushed} with the push)")
-                if len(written) == len(futs):
+                if len(seen) == len(futs):
                     break
-                until[0] = time.time() + 60
         if failed[0] or late[0]:
-            log(f"[inside] 5 rollout: {failed[0]} conversations failed and {late[0]} were not started (out of time); "
+            log(f"[inside] {stage}: {failed[0]} conversations failed and {late[0]} were not started (out of time); "
                 "they were NOT recorded - run the same command again to do them")
             return False
         return True
+
+    # ------------------------------------------------------------------ 6 the same push on the train-only KB
+    def rollout_tk(self):
+        """The KB of scripts/run_trainkb.py: built from the 2Wiki train split, nothing deleted. Episodes are
+        built as run_trainkb.py builds them; only the model call differs (here, with the push)."""
+        from kbgap import prompts
+        from kbgap.inside import HFChat
+        from kbgap.pipeline import load_workspace
+        from run_trainkb import load_ref_kb
+        a, top = self.a, (self.selected or {}).get("best")
+        if not (top and self.selected.get("gate")):
+            log("[inside] 6 whole KB: the push did not move the next move by 20 points in the sweep - no whole conversations")
+            return True
+        src = os.path.join(self.run_dir, "trainkb")
+        if not (a.trainkb_data_dir and a.data_dir and os.path.exists(os.path.join(a.trainkb_data_dir, "trainkb.jsonl"))):
+            log("[inside] 6 whole KB: no train-only KB data (--trainkb-data-dir, --data-dir) - skipped")
+            self.skipped = "stage 6: no train-only KB data"
+            return True
+        if not os.path.exists(os.path.join(src, "episodes.jsonl")):
+            log(f"[inside] 6 whole KB: no finished train-only-KB run in {src} - skipped")
+            self.skipped = "stage 6: no finished train-only-KB run"
+            return True
+        # the saved conversations of condition 2: which questions (half T), and the system prompt each one had
+        base = {}
+        with open(os.path.join(src, "episodes.jsonl"), encoding="utf-8") as fh:
+            for line in fh:
+                m = COND_RE.search(line[:4000])
+                if m and m.group(1) != "2":
+                    continue
+                e = json.loads(line)
+                if e.get("condition") != "2" or split_of(e["qid"]) != "T" or not e.get("messages"):
+                    continue
+                base[e["qid"]] = dict(key=e["key"], cat=e.get("cat"), system=e["messages"][0]["content"],
+                                      calls=int(e.get("n_tool_calls") or 0))
+        if a.limit:                # tests: a few questions per category
+            n_cat = {}
+            for q in sorted(base):
+                n_cat[base[q]["cat"]] = n_cat.get(base[q]["cat"], 0) + 1
+                if n_cat[base[q]["cat"]] > a.limit:
+                    del base[q]
+        # the categories take turns, each in an order given by a hash of the question id: what is done when
+        # the time runs out is a fair sample of every category, of about the same size in each; the two
+        # conversations of a question are next to each other
+        mixed = sorted(base, key=lambda q: hashlib.md5(("tk|" + q).encode()).hexdigest())
+        cats = sorted({base[q]["cat"] for q in mixed}, key=str)
+        per = [[q for q in mixed if base[q]["cat"] == c] for c in cats]
+        qids = [q for turn in itertools.zip_longest(*per) for q in turn if q is not None]
+        out_dir = os.path.join(self.run_dir, TK_DIR)
+        path = os.path.join(out_dir, "episodes.jsonl")
+        tidy_jsonl(path)
+        done = {(r["key"], r["condition"]) for r in read_jsonl(path)}
+        by_cat = {}
+        for q in qids:
+            by_cat[base[q]["cat"]] = by_cat.get(base[q]["cat"], 0) + 1
+        n_todo = sum((base[q]["key"], c) not in done for q in qids for c, _ in ROLLOUT_TK)
+        if not n_todo:
+            log(f"[inside] 6 whole KB: found {path} ({len(done)} conversations)")
+            return True
+        replies = sum(base[q]["calls"] + 2 for q in qids for c, _ in ROLLOUT_TK if (base[q]["key"], c) not in done)
+        need = replies * (self.spg or 1.0) * 1.5
+        log(f"[inside] 6 whole KB: half T of the train-only-KB questions: "
+            + ", ".join(f"{c} {n}" for c, n in sorted(by_cat.items(), key=lambda kv: str(kv[0])))
+            + f"; {n_todo} conversations to run ({len(done)} there), about {need / 60:.0f} min")
+        if self.left() < a.min_left:
+            log(f"[inside] 6 whole KB: {self.left() / 60:.0f} min left - not started: run the same command again")
+            return False
+        if self.left() < need:
+            log(f"[inside] 6 whole KB: {self.left() / 60:.0f} min left - as many conversations as the time allows "
+                "(in a mixed order over the categories); the same command does the rest")
+        os.makedirs(out_dir, exist_ok=True)
+        ws = load_workspace(a.trainkb_data_dir)
+        ref_kb = load_ref_kb(a.data_dir)          # the names of the answer (scores only; the agent never sees this KB)
+        prompts.configure(topk=a.topk, dense=type(ws.search).__name__.endswith("DenseSearch"))
+        if hasattr(self.eng, "attach"):
+            self.eng.attach(a.trainkb_data_dir)
+        side = {r["qid"]: r for r in read_jsonl(os.path.join(a.trainkb_data_dir, "trainkb.jsonl"))}
+        sel = {r["qid"]: r for r in read_jsonl(os.path.join(src, "selection.jsonl")) if r.get("accepted")}
+        jobs, bad, gone = [], 0, 0
+        for q in qids:
+            b = base[q]
+            inst = (ws.instances.get(q) or {}).get((b["cat"], "R+"))
+            st = (sel.get(q) or {}).get("stated_pids") or {}
+            if inst is None or q not in side or not (st.get("hop1") and st.get("hop2")) or inst.key != b["key"]:
+                gone += 1
+                continue
+            now = prompts.system_prompt("2", ws.kb.view(inst.deleted, inst.removed_relations).schema(), inst)
+            if now != b["system"]:
+                bad += 1
+                if bad == 1:
+                    log("[inside] 6 whole KB: " + first_difference(b["system"], now))
+                continue
+            for cond, push in ROLLOUT_TK:
+                if (inst.key, cond) not in done:
+                    jobs.append((inst, cond, push, st, side[q]))
+        if bad:
+            log(f"[inside] 6 whole KB: the system prompt built here differs from the saved run's for {bad} of {len(qids)} "
+                "questions (another --topk or data dir?) - no whole conversations")
+            self.skipped = "stage 6: the system prompt differs from the saved run's"
+            return True
+        if gone:
+            log(f"[inside] 6 whole KB: {gone} questions of the saved run are not in {a.trainkb_data_dir} or have no "
+                "judged passages in selection.jsonl - left out")
+        if not jobs:
+            return True
+        f, l, size = top["family"], top["layer"], top["size"]
+        chat = HFChat(self.eng, max_tokens=a.max_tokens, steer=self.steer(f, l, size))
+
+        def one(job):
+            inst, cond, push, st, row = job
+            gap, other = ("hop2", "hop1") if inst.fact_hop == 2 else ("hop1", "hop2")
+            inst = dataclasses.replace(inst, source_docs=list(st[gap]))
+            ep = PushEpisode(chat, ws.kb, ws.search, inst, "2", a.max_tool_calls,
+                             meta={"inst": inst, "condition": cond}, topk=a.topk, free_writes=True,
+                             aux_source=tuple(st[other]),
+                             bridge_names=(inst.title1,) if inst.fact_hop == 1 else (), push=push)
+            r = ep.run(save_messages=True)
+            pred = r["prediction"]           # the answer under its other name: the reference KB knows more names
+            r["alias"] = max(r["alias"], float(bool(pred) and inst.answer in ref_kb.resolve(pred)))
+            r.update(condition=cond, base_condition="2", push=push, push_at=ep.push_at, push_n=ep.push_n,
+                     engine="transformers", model=a.model, topk=a.topk, retriever=type(ws.search).__name__,
+                     push_setting=dict(family=f, layer=l, size=size), k_known=None, k_votes=None,
+                     kb="train-only", cat=row["cat"], x_status=row["x_status"], d_status=row["d_status"],
+                     title0=inst.title0, title1=inst.title1, t1=list(inst.t1), t2=list(inst.t2))
+            return r
+        return self.converse("6 whole KB", path, jobs, one, chat)
 
 
 def main():
@@ -700,6 +912,8 @@ def main():
     ap.add_argument("run_dir", help="runs/<tag>: its pilot/episodes.jsonl is read, inside/ is written")
     ap.add_argument("--model", required=True)
     ap.add_argument("--data-dir", default=None, help="the data dir of the runs (for stage 5)")
+    ap.add_argument("--trainkb-data-dir", default=None,
+                    help="the data dir of scripts/prepare_trainkb.py (for stage 6; its runs are in <run_dir>/trainkb)")
     ap.add_argument("--stages", default="1,2,3,4,5")
     ap.add_argument("--topk", type=int, default=3)
     ap.add_argument("--max-tool-calls", type=int, default=15)
@@ -723,25 +937,37 @@ def main():
     ap.add_argument("--thinking", action="store_true", help="the runs were made with thinking on")
     ap.add_argument("--no-save-states", action="store_true")
     ap.add_argument("--deadline", type=float, default=0, help="epoch seconds: a stage that would not finish is not started")
+    ap.add_argument("--write-every", type=float, default=60,
+                    help="whole conversations: finished ones are written, and a line is logged, this often (seconds)")
+    ap.add_argument("--min-left", type=float, default=600,
+                    help="stage 6 starts only with this many seconds left (it does what the time allows)")
     ap.add_argument("--limit", type=int, default=0, help="tests: use the first N questions only")
     a = ap.parse_args()
     stages = {s.strip() for s in a.stages.split(",")}
     a.fractions = [float(x) for x in a.fractions.split(",") if x.strip()]
     a.strengths = [float(x) for x in a.strengths.split(",") if x.strip()]
+    if a.deadline and time.time() >= a.deadline:      # nothing is loaded when the time is already up
+        log(f"[inside] out of time before stages {a.stages} of {a.run_dir}: run the same command again")
+        sys.exit(4)
     run = Run(a)
     run.load()
     ok = True
-    if stages & {"2", "3", "4", "5"}:
+    if stages & {"2", "3", "4", "5", "6"}:
         ok = run.directions()
     elif "1" in stages:
         run.states()
         run.save_states(run.sweep_layers)
-    if ok and stages & {"3", "4", "5"}:
+    if ok and stages & {"3", "4", "5", "6"}:
         ok = run.sweep()
     if ok and "4" in stages:
         ok = run.test()
     if ok and "5" in stages:
         ok = run.rollout()
+    if ok and "6" in stages:
+        ok = run.rollout_tk()
+    if ok and run.skipped:         # exit 5: not run, and running the same command again would not change that
+        log(f"[inside] skipped ({run.skipped}): {run.out} ({(time.time() - run.t0) / 60:.0f} min)")
+        sys.exit(5)
     log(f"[inside] {'done' if ok else 'stopped early'}: {run.out} ({(time.time() - run.t0) / 60:.0f} min)")
     sys.exit(0 if ok else 4)
 

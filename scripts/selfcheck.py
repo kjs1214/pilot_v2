@@ -51,7 +51,7 @@ def main():
     if "G" in by:
         check("condition G: a correct generated write lets the agent finish from the KB",
               all(acc(e) for e in by["G"]), f"{sum(acc(e) for e in by['G']):.0f} of {len(by['G'])}")
-    for c in ("2", "2p", "3", "3h"):
+    for c in ("2", "2p", "3", "3h", "4", "4p"):
         rp = [e for e in by.get(c, []) if e["rmode"] == "R+"]
         if rp:
             a_ = sum(acc(e) for e in rp) / len(rp)
@@ -69,6 +69,9 @@ def main():
         bad = [w for e in rminus if CONDITIONS[e["condition"]]["add"] == "verified"
                for w in e["writes"] if w["accepted"] and w.get("on_gap")]
         check("R-: verified kb_add cannot write the gap fact without a source passage", not bad, f"{len(bad)} accepted")
+        bad = [w for e in rminus if CONDITIONS[e["condition"]].get("fill") == "kb" and CONDITIONS[e["condition"]].get("verify")
+               for w in e["writes"] if w["accepted"] and w.get("on_gap")]
+        check("R-: checked kb_fill cannot write the gap fact without a source passage", not bad, f"{len(bad)} accepted")
     for c, spec in CONDITIONS.items():
         xs = by.get(c, [])
         if not xs:
@@ -84,6 +87,19 @@ def main():
             check(f"condition {c}: the answer stage uses kb_lookup only",
                   all(set(e.get("ans_calls_detail", {})) <= {"kb_lookup"} for e in xs))
             check(f"condition {c}: the augment stage never answers", all(e.get("aug_end") != "answered" for e in xs))
+    for c in ("4", "4u"):
+        xs = by.get(c, [])
+        if not xs:
+            continue
+        check(f"condition {c}: no passage text reaches the agent",
+              all(not any("[P" in m["content"] for m in (e.get("messages") or []) if m["role"] == "user") for e in xs))
+        check(f"condition {c}: tool calls = the agent's calls + the further searches of kb_fill",
+              all(e["n_tool_calls"] == sum(e["calls"].values()) + sum(max(0, len(f["tries"]) - 1) for f in e["fills"])
+                  for e in xs if e["finish"] != "budget"))
+        check(f"condition {c}: every search of kb_fill is counted", all(e["fill_searches"] == sum(len(f["tries"]) for f in e["fills"]) for e in xs))
+        named = [e for e in xs if e["fills"]]
+        check(f"condition {c}: the fact named in kb_fill is scored as the gap", named and all(e["gap_detected"] for e in named),
+              f"{sum(e['gap_detected'] for e in named)} of {len(named)}")
     gap = [e for e in eps if CONDITIONS[e["condition"]]["gap"] and e["gap_stated"]]
     if gap:
         check("named gaps are scored as the deleted fact", all(e["gap_detected"] for e in gap),

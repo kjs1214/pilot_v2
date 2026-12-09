@@ -8,9 +8,11 @@ import re
 import zlib
 
 from .agent import ACTION_RE, parse_action
+from .prompts import FILL_ASK
 from .text import norm, strip_paren, surface_forms
 
 P_BLOCK = re.compile(r"\[P(\d+)\] (.*?)(?=\n\n\[P\d+\] |\Z)", re.S)
+FACT_RE = re.compile(r"^Fact wanted: (.*) \| (.*) \| \?$", re.M)
 
 
 def act(tool: str, **args) -> str:
@@ -23,10 +25,45 @@ def knows(inst) -> bool:
     return zlib.crc32(f"{inst.qid}|{inst.fact_hop}".encode()) % 2 == 0
 
 
+def fill_value(inst, s: str, r: str):
+    """The gold value of the chain fact named by (subject, relation); None for any other fact."""
+    x, r1, d = inst.t1
+    _, r2, y = inst.t2
+    key = norm(strip_paren(s or ""))
+    for names, rel, value in (((x, inst.title0), r1, d), ((d, inst.title1), r2, y)):
+        if rel == r and any(key == norm(strip_paren(n)) for n in names if n):
+            return value
+    return None
+
+
+def fill_reply(prompt: str, value) -> str:
+    """Step 4 of kb_fill by the gold policy (prompt: the user message of prompts.fill_messages): a passage
+    that has the gold value - one that also names the subject if there is one - or none."""
+    m = FACT_RE.search(prompt)
+    if not (value and m):
+        return "<found>none</found>"
+    vf = [f for f in surface_forms(value) if len(f) >= 3]
+    sf = [f for f in surface_forms(m.group(1)) if len(f) >= 3]
+
+    def found(pid):
+        return "<found>" + json.dumps({"passage_id": f"P{pid}", "value": value}, ensure_ascii=False) + "</found>"
+    body = prompt.split("Passages:\n", 1)[-1].rsplit("\n\n" + FILL_ASK, 1)[0]
+    first = None
+    for pid, text in P_BLOCK.findall(body):
+        t = norm(text)
+        if any(f in t for f in vf):
+            if any(f in t for f in sf):
+                return found(pid)
+            first = pid if first is None else first
+    return found(first) if first is not None else "<found>none</found>"
+
+
 class OracleLLM:
     def chat(self, messages, meta=None) -> str:
         if meta and meta.get("condition") == "judge":
             return "yes"              # the gold policy only writes / checks true, stated facts
+        if meta and meta.get("condition") == "fill":
+            return fill_reply(messages[-1]["content"], fill_value(meta["inst"], *meta["fact"]))
         if not meta or messages[0]["role"] != "system":
             if meta and meta.get("condition") == "probe" and knows(meta["inst"]):
                 return meta["inst"].gold_fill
@@ -38,6 +75,7 @@ class OracleLLM:
         stage1 = "Your job is not to answer the question" in sys      # two-phase: augment only
         give_up = act("finish") if stage1 else "<answer>unknown</answer>"
         can_search = "- search:" in sys
+        fill, find = "- kb_fill:" in sys, "- find:" in sys          # conditions 4 / 4u and 4p
         add = "verified" if "cited passage" in sys else ("generated" if "own knowledge" in sys else None)
         gap_rule = "<missing>" in sys
         acts = []
@@ -76,6 +114,16 @@ class OracleLLM:
                 if not any(a.get("relation") == rel for a in adds):
                     return miss + act("kb_add", subject=subj_title, relation=rel, object=value)
                 return None
+            if fill:      # name the gap once; the run searches, checks and writes
+                asked = any(n == "kb_fill" and a.get("subject") == subj_title and a.get("relation") == rel
+                            for n, a in acts)
+                return give_up if asked else act("kb_fill", subject=subj_title, relation=rel)
+            if find:      # name the gap; ask again for further passages until one has the value
+                if passage_with(value) is not None:
+                    return None
+                n = sum(1 for nm, a in acts if nm == "find" and a.get("subject") == subj_title
+                        and a.get("relation") == rel)
+                return act("find", subject=subj_title, relation=rel) if n < 3 else give_up
             if not can_search:
                 return give_up
             pid = passage_with(value)

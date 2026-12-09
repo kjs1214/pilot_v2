@@ -3,6 +3,7 @@
 Protocol (model-agnostic, no native tool calling needed):
   ... free text ... <missing>s | r | ?</missing> <action>{"tool": ..., "args": {...}}</action>
   ... free text ... <answer>...</answer>
+Conditions 4 / 4u add a tool that is a procedure of the run (kb_fill): see Episode.kb_fill.
 """
 from __future__ import annotations
 
@@ -13,21 +14,25 @@ from collections import Counter
 
 from .errors import ContextOverflow
 from .kb import EmptyView, KnowledgeBase, fmt
-from .judge import entails, same_relation, supports
-from .prompts import CONDITIONS, NOTES, PROMPT_VERSION, answer_prompt, augment_prompt, system_prompt, tools_for
+from .judge import entails, judge_messages, same_relation, supports
+from .prompts import (CONDITIONS, NOTES, PROMPT_VERSION, answer_prompt, augment_prompt, fill_messages,
+                      system_prompt, tools_for)
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
                    strip_paren)
+from .variants import probe_question
 
 ACTION_RE = re.compile(r"<action>(.*?)</action>", re.S)
 ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.S)
 MISSING_RE = re.compile(r"<missing>(.*?)</missing>", re.S)
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 PID_RE = re.compile(r"(\d+)")
+FOUND_RE = re.compile(r"<found>(.*?)</found>", re.S)
 
 MAX_FORMAT_ERRORS = 2
 PASSAGE_CHARS = 700      # search results show this much of each passage
 READ_CHARS = 4000        # `read` shows this much (covers >99% of passages)
+FILL_TRIES = 3           # searches per named fact (kb_fill, find); the query changes with each one
 
 
 # ---------------------------------------------------------------- parsing
@@ -140,6 +145,68 @@ def first_arg(args: dict, *keys):
             return str(args[k])
     vals = [v for v in args.values() if isinstance(v, str) and v]
     return vals[0] if vals else ""
+
+
+_NONE_WORDS = {"none", "no", "n/a", "not stated", "not found", "unknown", "no passage", "null"}
+
+
+def parse_found(text: str):
+    """What the model picked in step 4 of kb_fill (reading the passages of one search):
+    (passage id or None, value or None, tagged).
+
+    Asked for: <found>{"passage_id": "P123", "value": "..."}</found> or <found>none</found>.
+    (None, None, _) means "no passage states it". tagged=False: the reply has no <found> tag (a bare JSON
+    object with a value is still taken; anything else is none). Also read: "P123 | value" and "P123: value"
+    inside the tag. A pick whose passage id cannot be read keeps its value; the caller then looks for the
+    passage that has the value."""
+    body = THINK_RE.sub("", text or "")
+    found = FOUND_RE.findall(body)
+    tagged = True
+    if found:
+        raw = found[-1]
+    else:
+        i = body.rfind("<found>")
+        tagged = i >= 0
+        raw = body[i + len("<found>"):] if tagged else body       # the closing tag was left out, or no tag at all
+    raw = raw.strip().strip("`").strip()
+    pid, value = None, None
+    obj = None
+    cand = json_object_at(raw, raw.find("{"))
+    if cand:
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            try:
+                obj = ast.literal_eval(cand)
+            except Exception:
+                obj = None
+    if isinstance(obj, dict):
+        value = next((obj[k] for k in ("value", "object", "answer") if obj.get(k) not in (None, "")), None)
+        ref = next((obj[k] for k in ("passage_id", "passage", "id", "pid") if obj.get(k) not in (None, "")), None)
+        m = PID_RE.search(str(ref)) if ref is not None else None
+        if m is None:                      # the id written in front of the object: P123 {"value": "..."}
+            m = re.search(r"\b[Pp](\d+)\b", raw[:raw.find("{")])
+        pid = int(m.group(1)) if m else None
+        value = "" if value is None else str(value)
+    elif not tagged:
+        return None, None, False
+    else:
+        if not found:                      # no closing tag and no JSON: that line only
+            raw = raw.splitlines()[0] if raw else ""
+        parts = [p.strip() for p in raw.split("|")]
+        value = raw
+        if len(parts) >= 2:                # "P123 | value"; a whole triple after the id keeps its last part
+            m = re.fullmatch(r"\[?[Pp]?\s*(\d+)\]?", parts[0])
+            pid = int(m.group(1)) if m else None
+            value = parts[-1]
+        else:
+            m = re.match(r"^\[?[Pp](\d+)\]?\s*[:,\-]?\s*(.*)$", raw, re.S)
+            if m:
+                pid, value = int(m.group(1)), m.group(2)
+    value = value.strip().strip("\"'").strip()
+    if not value or norm(value).strip(" .") in _NONE_WORDS:
+        return None, None, tagged
+    return pid, value, tagged
 
 
 # ---------------------------------------------------------------- matching
@@ -294,6 +361,17 @@ class Episode:
         self.repeats = 0                 # identical search or read issued again
         self.judge_calls = 0             # entailment checks for verified writes (not agent tool calls)
         self.n_prefill = 0               # tool calls written into the transcript before the first turn
+        # fill as a procedure (4, 4u: kb_fill; 4p: find). Every search made for a named fact is a tool call.
+        self.verify = bool(c.get("verify", True))
+        self.fills: list[dict] = []      # one record per kb_fill / find call
+        self.fill_state: dict = {}       # (subject, relation) -> searches used and passages retrieved so far
+        self.n_fill_search = 0           # searches made by kb_fill / find
+        self.n_fill_llm = 0              # model calls of step 4 (reading the passages of one search)
+        self.n_fill_passages = 0         # passages handed to step 4 (kb_fill) or to the agent (find)
+        self.budget_left = max_tool_calls    # tool calls still free after the current one (set by run)
+        self.extra_calls = 0             # tool calls the current call used beyond itself (set by kb_fill)
+        self.n_turns = 0                 # model calls of the agent loop itself
+        self.chars_in = 0                # prompt characters over the agent's turns, step 4 of kb_fill and the triple checks
         # a sentence appended to search / read results: once, to the first result that shows the bridge
         # (2xt, 2kt, 2rt), or to every result (2ka, 2ra: note_when "always")
         self.note = c.get("note")
@@ -309,6 +387,10 @@ class Episode:
         self.fill_forms = [f for f in kb.forms(inst.gold_fill) if len(f) >= 3]
         other = inst.t2[2] if inst.fact_hop == 1 else inst.t1[2]      # value of the other chain fact
         self.aux_forms = [f for f in kb.forms(other) if len(f) >= 3]
+
+    def _count(self, messages) -> None:
+        """Size of one prompt (a cost that, unlike tool calls, also covers the model calls inside kb_fill)."""
+        self.chars_in += sum(len(m["content"]) for m in messages)
 
     # -- tools
     def run_tool(self, name: str, args: dict) -> str:
@@ -344,6 +426,10 @@ class Episode:
             return f"[P{pid}] {text}"
         if name == "kb_add" and ({"kb_add_verified", "kb_add_generated"} & self.tools):
             return self.kb_add(args)
+        if name == "kb_fill" and "kb_fill" in self.tools:
+            return self.kb_fill(args)
+        if name == "find" and "find" in self.tools:
+            return self.find(args)
         return f'Error: tool "{name}" is not available.'
 
     def _note_source(self, pid: int, shown_text: str):
@@ -500,6 +586,7 @@ class Episode:
             # both names appearing is not enough ("king of Dahomey" is not a place of death):
             # the passage has to state the triple
             self.judge_calls += 1
+            self._count(judge_messages(doc_string(self.search_engine.docs[pid])[:READ_CHARS], s, r, o))
             stated = entails(self.llm, doc_string(self.search_engine.docs[pid])[:READ_CHARS], s, r, o,
                              meta={"inst": self.inst})
             rec["stated"] = stated
@@ -512,6 +599,155 @@ class Episode:
         self.writes.append(rec)
         src = f" (source P{rec['passage_id']})" if rec["passage_id"] is not None else ""
         return f"Added: {fmt(t)}{src}"
+
+    # -- fill as a procedure (conditions 4, 4u: kb_fill; 4p: find)
+    @staticmethod
+    def _fact_args(args: dict):
+        s = str(args.get("subject") or args.get("entity") or args.get("name") or "").strip()
+        r = str(args.get("relation") or args.get("property") or args.get("predicate") or "").strip()
+        return s, r
+
+    def _schema_relation(self, r: str) -> str:
+        """The KB's own name for the relation when the agent used another one for it (the same key, or a
+        paraphrase the synonym table knows), so that a filled fact sits with the KB's facts."""
+        a = _key(r)
+        schema = self.view.schema()
+        for g in schema:
+            if _key(g) == a:
+                return g
+        for g in schema:
+            if a in {_key(x) for x in REL_SYNONYMS.get(norm(g), ())}:
+                return g
+        return r
+
+    def _kb_has(self, s: str, r: str) -> list[tuple]:
+        names = self.kb.resolve(s) or [n for n in self.view.added if norm(n) == norm(s)]
+        return [t for n in names for t in self.view.visible(n) if _key(t[1]) == _key(r)]
+
+    @staticmethod
+    def _fill_queries(s: str, r: str) -> list[str]:
+        """The searches for one named fact, in order: the plain "subject relation" (the query of
+        naive_rank), the fact as a question, the subject alone. Built from the name of the gap only."""
+        out: list[str] = []
+        for q in (f"{s} {r}", probe_question(s, r), s):
+            if q and norm(q) not in {norm(x) for x in out}:
+                out.append(q)
+        return out[:FILL_TRIES]
+
+    def _fill_search(self, st: dict, queries: list[str]):
+        """The next search for this fact: (query, hits). Passages already retrieved for it are left out."""
+        q = queries[st["tries"]]
+        st["tries"] += 1
+        self.n_fill_search += 1
+        hits = list(self.search_engine.search(q, k=self.topk, exclude=self.blocked | st["seen"]))
+        st["seen"] |= {h["id"] for h in hits}
+        return q, hits
+
+    def _fill_start(self, args: dict, tool: str):
+        """Shared first steps of kb_fill and find: (record, reply or None, subject, relation, state, queries)."""
+        s, said = self._fact_args(args)
+        rec = dict(tool=tool, subject=s, relation=said, relation_said=said, tries=[], result=None,
+                   object=None, passage_id=None)
+        self.fills.append(rec)
+        if not (s and said):
+            rec["result"] = "malformed"
+            return rec, (f"Error: {tool} takes the subject and the relation of the missing fact: "
+                         '{"subject": "...", "relation": "..."}.'), s, said, None, None
+        r = rec["relation"] = self._schema_relation(said)
+        have = self._kb_has(s, r)
+        if have:                               # step 2: the KB has it after all, nothing is searched
+            rec.update(result="exists", object=have[0][2])
+            return rec, "Already in the KB:\n" + "\n".join(fmt(t) for t in have), s, r, None, None
+        st = self.fill_state.setdefault((norm(s), _key(r)), {"tries": 0, "seen": set()})
+        return rec, None, s, r, st, self._fill_queries(s, r)
+
+    def kb_fill(self, args: dict) -> str:
+        """Find one named fact in the passages and add it to the KB (see kbgap/prompts.py, conditions 4 / 4u).
+        The agent sees a KB line or "Not found", never a passage."""
+        rec, reply, s, r, st, queries = self._fill_start(args, "kb_fill")
+        if reply is not None:
+            return reply
+        if st["tries"] >= len(queries):
+            rec["result"] = "repeat"
+            self.repeats += 1
+            return (f"Not found: {s} | {r} | ? was searched for before and no passage states it. "
+                    "Try another name for the subject or for the relation, or answer.")
+        allowed = 1 + max(self.budget_left, 0)     # the call itself is one tool call; each further search one more
+        n = 0
+        while st["tries"] < len(queries) and n < allowed:
+            q, hits = self._fill_search(st, queries)                       # step 3
+            n += 1
+            self.extra_calls = n - 1
+            t = dict(query=q, pids=[h["id"] for h in hits], verdict="no_passages")
+            rec["tries"].append(t)
+            if not hits:
+                continue
+            passages = []
+            for h in hits:
+                text = doc_string(h)[:READ_CHARS]
+                self.shown.add(h["id"])
+                self._note_source(h["id"], text)
+                passages.append((h["id"], text))
+            self.n_fill_passages += len(passages)
+            self.n_fill_llm += 1
+            msgs = fill_messages(s, r, passages)
+            self._count(msgs)
+            try:                                                           # step 4
+                out = self.llm.chat(msgs, meta=dict(self.meta or {}, condition="fill", fact=(s, r)))
+            except ContextOverflow:
+                t["verdict"] = "context"
+                continue
+            pid, value, tagged = parse_found(out)
+            t.update(reply=(out or "")[-400:], tagged=tagged)
+            if value is None:
+                t["verdict"] = "none"
+                continue
+            if pid not in t["pids"]:
+                # no id, or not one of these passages: the first of them that has the value
+                forms = [f for f in self.kb.forms(value) if len(f) >= 2]
+                pid = next((p for p, text in passages if any(f in norm(text) for f in forms)), None)
+                t["pid_recovered"] = pid is not None
+            w = dict(subject=s, relation=r, object=value, passage_id=pid, accepted=False, via="kb_fill")
+            self.writes.append(w)
+            t.update(value=value, passage_id=pid)
+            if pid is None:
+                w["message"] = t["verdict"] = "no_passage"
+                continue
+            if self.verify:                                                # step 5: as verified kb_add
+                text = norm(doc_string(self.search_engine.docs[pid]))
+                if not (any(f in text for f in self.kb.forms(s)) and any(f in text for f in self.kb.forms(value))):
+                    w["message"] = t["verdict"] = "not_in_passage"
+                    continue
+                self.judge_calls += 1
+                self._count(judge_messages(doc_string(self.search_engine.docs[pid])[:READ_CHARS], s, r, value))
+                w["stated"] = entails(self.llm, doc_string(self.search_engine.docs[pid])[:READ_CHARS], s, r, value,
+                                      meta={"inst": self.inst})
+                if not w["stated"]:
+                    w["message"] = t["verdict"] = "not_stated"
+                    continue
+            triple = self.view.add(s, r, value)
+            w.update(accepted=True, message="ok")
+            t["verdict"] = "added"
+            rec.update(result="added", object=value, passage_id=pid)
+            return f"Added: {fmt(triple)} (source P{pid})"                 # step 6
+        rec["result"] = "not_found" if st["tries"] >= len(queries) else "budget"
+        return f"Not found: the passages searched do not state {s} | {r} | ?."
+
+    def find(self, args: dict) -> str:
+        """Condition 4p: the searches of kb_fill, one per call, the passages handed back as they are."""
+        rec, reply, s, r, st, queries = self._fill_start(args, "find")
+        if reply is not None:
+            return reply
+        if st["tries"] >= len(queries):
+            rec["result"] = "repeat"
+            self.repeats += 1
+            return ("No further passages for this fact. Read a passage in full, try another name for the "
+                    "subject, or answer.")
+        q, hits = self._fill_search(st, queries)
+        rec["tries"].append(dict(query=q, pids=[h["id"] for h in hits], verdict="shown" if hits else "no_passages"))
+        rec["result"] = "shown" if hits else "no_passages"
+        self.n_fill_passages += len(hits)
+        return self._show_hits(hits) if hits else "No passages found."
 
     # -- loop
     def run(self, save_messages: bool = False) -> dict:
@@ -532,6 +768,8 @@ class Episode:
             except ContextOverflow:
                 finish = "context"
                 break
+            self.n_turns += 1
+            self._count(messages)
             messages.append({"role": "assistant", "content": out})
             kind, payload, miss, was_lenient = parse_turn(out)
             missing_stmts += miss
@@ -552,6 +790,12 @@ class Episode:
             consecutive_fmt = 0
             name, args = parse_action(payload)
             name = (name or "").strip()
+            if name in ("kb_fill", "find") and not miss:
+                # the call names the missing fact itself: scored like a <missing> statement
+                s_, r_ = self._fact_args(args)
+                if s_ and r_:
+                    miss = [f"{s_} | {r_} | ?"]
+                    missing_stmts += miss
             # with free_writes, recording (kb_add / note_add) does not use up the search budget,
             # so conditions that write are not cut short compared with search-only ones
             free = self.free_writes and name in ("kb_add", "note_add") and self.n_free_writes < self.max_writes
@@ -563,6 +807,8 @@ class Episode:
                 except ContextOverflow:
                     finish = "context"
                     break
+                self.n_turns += 1
+                self._count(messages)
                 messages.append({"role": "assistant", "content": final})
                 k2, p2, m2, l2 = parse_turn(final)
                 missing_stmts += m2
@@ -576,7 +822,10 @@ class Episode:
             else:
                 n_tool += 1
             self.calls[name or "invalid"] += 1
+            self.budget_left = self.max_tool_calls - n_tool
             obs = self.run_tool(name, args) if name else "Error: could not parse the action JSON."
+            n_tool += self.extra_calls            # searches inside kb_fill beyond its first (0 for every other tool)
+            self.extra_calls = 0
             obs = self._with_note(name, obs, n_act)
             n_act += 1
             messages.append({"role": "user", "content": "Observation:\n" + obs})
@@ -588,7 +837,9 @@ class Episode:
         """The <missing> statement the agent acted on: the one stated with (or last before) its first
         search - or its first kb_add in condition G. Statements made before looking at the KB are
         guesses from the question and are superseded by later ones."""
-        trigger = "kb_add" if CONDITIONS[self.cond]["add"] == "generated" else "search"
+        c = CONDITIONS[self.cond]
+        trigger = ("kb_add" if c["add"] == "generated"
+                   else {"kb": "kb_fill", "passages": "find"}.get(c.get("fill"), "search"))
         last = None
         for stmts, tool in gap_events:
             if stmts:
@@ -620,6 +871,16 @@ class Episode:
                 and value_match(self.kb, w["object"], o)
                 for names, r, o in chain)
         acc = [w for w in self.writes if w["accepted"]]
+        for f in self.fills:          # which chain fact a kb_fill / find call was about, and how it went
+            hop = next((k for k, (names, r, o) in enumerate(chain, start=1)
+                        if name_match(self.kb, f["subject"], *names) and relation_match(f["relation"], r)), None)
+            f["hop"] = hop
+            src = (self.source if hop == inst.fact_hop else self.aux_source) if hop else set()
+            pids = {p for t in f["tries"] for p in t["pids"]}
+            # a passage judged (at selection) to state that fact was among those retrieved for it
+            f["src_retrieved"] = bool(pids & src) if hop and src else None
+            f["correct"] = (bool(value_match(self.kb, f["object"], chain[hop - 1][2]))
+                            if hop and f["object"] is not None else None)
 
         def wrote(names, r, o):       # one of the chain facts is in the agent's KB
             return any(name_match(self.kb, w["subject"], *names) and relation_match(w["relation"], r)
@@ -631,7 +892,7 @@ class Episode:
         store = {
             "kb_mode": self.kb_mode,
             "store": ("notes" if "note_add" in self.tools
-                      else "kb" if any(t.startswith("kb_add") for t in self.tools) else "none"),
+                      else "kb" if any(t.startswith("kb_add") or t == "kb_fill" for t in self.tools) else "none"),
             "wrote_hop1": wrote(*chain[0]), "wrote_hop2": wrote(*chain[1]),
             "noted_bridge": noted(d), "noted_answer": noted(y),
             "notes": self.notes, "n_notes_accepted": sum(n["accepted"] for n in self.notes),
@@ -661,6 +922,9 @@ class Episode:
             "write_correct": any(w["correct"] for w in acc),
             "write_wrong": any(w["on_gap"] and not w["correct"] for w in acc),
             "saw_source": self.saw_source,
+            "n_turns": self.n_turns or None, "fills": self.fills, "fill_searches": self.n_fill_search,
+            "fill_llm_calls": self.n_fill_llm, "fill_passages": self.n_fill_passages,
+            "chars_in": self.chars_in or None,
             "messages": messages,
         }
 

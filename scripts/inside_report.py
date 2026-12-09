@@ -14,6 +14,9 @@ every number below is from half T unless a table says otherwise.
              (0.5 = not at all, 1 = perfectly)
   push       the direction, scaled to a share of the state's own size ("size"), added to one layer at the last
              prompt token and at every token the model writes in that turn
+Section 7 (stage 6 of scripts/inside.py) is on another KB: the train-only KB of scripts/run_trainkb.py, where
+nothing was deleted and the gaps are whatever the KB does not happen to contain. --trainkb-data-dir gives the
+share of each kind of gap (trainkb_stats.json), for the numbers over the KB as a whole.
 """
 import argparse
 import json
@@ -29,8 +32,9 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 
 import behavior as B  # noqa: E402
 from cause_report import classify  # noqa: E402
-from inside import COND_RE, FIRST, VALID, auc, split_of, usable  # noqa: E402
+from inside import COND_RE, FIRST, TK_DIR, VALID, auc, split_of, usable  # noqa: E402
 from kbgap.pipeline import read_jsonl  # noqa: E402
+from trainkb_report import ALL_CATS, load_weights, path_of  # noqa: E402
 
 KIND_COLS = (("kb_bridge", "KB lookup of the bridge"), ("search_bridge", "search naming the bridge"),
              ("search", "other search"), ("read", "read"), ("kb_other", "other KB lookup"), ("answer", "answer"),
@@ -48,6 +52,17 @@ SETTING_WHAT = (("none", "no push"), ("push", "push"), ("minus", "opposite push"
 ROLL_WHAT = (("2", "2, saved run (vLLM)"), ("2h", "2h: run here, no push"), ("2vt", "2vt: push at the moment"),
              ("2va", "2va: push after every search / read result"), ("2r", "2r, saved: sentence in the rules"),
              ("2rt", "2rt, saved: note at the moment"), ("2ra", "2ra, saved: note on every search result"))
+TK_SAVED = ("2", "2r", "2ra")
+TK_WHAT = (("2", "2, saved run (vLLM)"), ("2h", "2h: run here, no push"),
+           ("2va", "2va: push after every search / read result"), ("2r", "2r, saved: sentence in the rules"),
+           ("2ra", "2ra, saved: the sentence on every search / read result"))
+# (label, what, (c2, c1), (c4, c3) or None): c2 - c1, or (c2 - c1) - (c4 - c3), on the same questions
+TK_DELTAS = (("2h − 2", "run here instead of through vLLM, no push", ("2h", "2"), None),
+             ("2va − 2h", "the push after every search / read result", ("2va", "2h"), None),
+             ("2r − 2", "saved: \"go back to the KB\" in the rules", ("2r", "2"), None),
+             ("2ra − 2", "saved: the same sentence on every search / read result", ("2ra", "2"), None),
+             ("(2va − 2h) − (2r − 2)", "the push against the sentence in the rules", ("2va", "2h"), ("2r", "2")),
+             ("(2va − 2h) − (2ra − 2)", "the push against the sentence on every result", ("2va", "2h"), ("2ra", "2")))
 
 
 def pct(x):
@@ -68,6 +83,21 @@ def ci(d, scale=100.0, digits=1):
     if not d:
         return "–"
     m, lo, hi = B.boot([float(x) for x in d])
+    return f"{scale * m:+.{digits}f} [{scale * lo:+.{digits}f}, {scale * hi:+.{digits}f}]"
+
+
+def strat(d, weights, scale=100.0, digits=1, b=2000):
+    """Mean over the whole KB of per-question differences d[category]: the category means weighted by how
+    often the categories occur, with a 95% interval (questions resampled within each category)."""
+    if not weights or any(not d.get(c) for c in ALL_CATS):
+        return "–"
+    rng = np.random.default_rng(0)
+    m, tot = 0.0, np.zeros(b)
+    for c in ALL_CATS:
+        x = np.asarray(d[c], dtype=np.float64)
+        m += weights[c] * float(x.mean())
+        tot += weights[c] * x[rng.integers(0, len(x), size=(b, len(x)))].mean(1)
+    lo, hi = np.percentile(tot, [2.5, 97.5])
     return f"{scale * m:+.{digits}f} [{scale * lo:+.{digits}f}, {scale * hi:+.{digits}f}]"
 
 
@@ -101,7 +131,7 @@ def saved_episodes(run_dir, conds):
     return out
 
 
-def report(run_dir, stats=None):
+def report(run_dir, stats=None, weights=None):
     stats = {} if stats is None else stats
     d = os.path.join(run_dir, "inside")
     name = os.path.basename(run_dir.rstrip("/"))
@@ -117,7 +147,8 @@ def report(run_dir, stats=None):
     gen = defaultdict(dict)                      # (stage, set, setting) -> {pid: kind}
     for r in read_jsonl(os.path.join(d, "gen.jsonl")):
         gen[(r["stage"], r["set"], r["setting"])][r["pid"]] = r["kind"]
-    stats.update(name=name, model=meta.get("model"), read={}, states={}, sents={}, push={}, other={}, roll={}, checks={})
+    stats.update(name=name, model=meta.get("model"), read={}, states={}, sents={}, push={}, other={}, roll={}, checks={},
+                 tk={})
     L = [f"# Inside the model — {name} ({meta.get('model')}; {meta.get('n_layers')} layers)\n",
          "Half S of the questions: direction, layer and strength. Half T: every number below, unless a table says "
          "otherwise. Gap A, R+.\n"]
@@ -396,7 +427,131 @@ def report(run_dir, stats=None):
             L.append(f"| {c2} − {c1} | {len(both)} | " + " | ".join(cells) + " |")
             stats["roll_deltas"][(c2, c1)] = cells
 
-    for n_, section in enumerate((section0, section1, section2, section3, section4, section5, section6)):
+    # ------------------------------------------------------------------ 7 the KB whose gaps nobody made
+    def section7():
+        tk = os.path.join(run_dir, TK_DIR)
+
+        def prep(e, sem):
+            acts = B.actions(e)
+            e["_path"] = (path_of(e, [e["gold_fill"], e.get("title1")], [e["gap"][0], e.get("title0")])[0]
+                          if e.get("fact_hop") == 1 else None)
+            e["_searches"] = sum(n == "search" for n, _, _ in acts)
+            e["_kb"] = sum(n == "kb_lookup" for n, _, _ in acts)
+            e["_sem"] = sem.get((e["key"], e["condition"]))
+            e.pop("messages", None)
+            return e
+        rows = defaultdict(dict)                     # (category, condition) -> {qid: episode}
+        sem_new = load_scores(os.path.join(tk, "semantic.jsonl"))
+        for e in read_jsonl(os.path.join(tk, "episodes.jsonl")):
+            rows[(e["cat"], e["condition"])][e["qid"]] = prep(e, sem_new)
+        if not rows:
+            return
+        sem_old = load_scores(os.path.join(run_dir, "trainkb", "semantic.jsonl"))
+        with open(os.path.join(run_dir, "trainkb", "episodes.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                m = COND_RE.search(line[:4000])
+                if m and m.group(1) not in TK_SAVED:
+                    continue
+                e = json.loads(line)
+                if e["condition"] in TK_SAVED and split_of(e["qid"]) == "T":
+                    rows[(e["cat"], e["condition"])][e["qid"]] = prep(e, sem_old)
+        qs = {c: sorted(set(rows[(c, "2")]) & set(rows[(c, "2h")]) & set(rows[(c, "2va")])) for c in ALL_CATS}
+        cats = [c for c in ALL_CATS if qs[c]]
+        if not cats:
+            return
+        full = len(cats) == len(ALL_CATS) and bool(weights)
+
+        def eps(c, cond):
+            return [rows[(c, cond)][q] for q in qs[c] if q in rows.get((c, cond), {})]
+        used = [e for c in cats for cond, _ in TK_WHAT for e in eps(c, cond)]
+        use_sem = all(e["_sem"] is not None for e in used)
+        acc = (lambda e: float(e["_sem"])) if use_sem else B.lenient
+
+        def over(cond, f):          # the whole KB: only if the row has every shared question of every category
+            if not full or any(len(eps(c, cond)) != len(qs[c]) for c in ALL_CATS):
+                return None
+            return sum(weights[c] * mean(f(e) for e in eps(c, cond)) for c in ALL_CATS)
+
+        def diffs(c, pair, f):
+            c2, c1 = pair
+            a, b = rows.get((c, c2), {}), rows.get((c, c1), {})
+            return {q: f(a[q]) - f(b[q]) for q in qs[c] if q in a and q in b}
+
+        def delta(c, pair, minus, f):
+            d = diffs(c, pair, f)
+            if minus:
+                d2 = diffs(c, minus, f)
+                d = {q: d[q] - d2[q] for q in d if q in d2}
+            return [d[q] for q in sorted(d)]
+        of = {c: len(rows.get((c, "2"), {})) for c in ALL_CATS}
+        part = any(len(qs[c]) < of[c] for c in ALL_CATS)
+        L.append("\n## 7. The same push on the KB whose gaps nobody made (train-only KB, half T)\n")
+        L.append("The KB is built from the 2Wiki train split alone and nothing was deleted (scripts/run_trainkb.py). "
+                 "NP: both chain facts are in it; NA: the first-hop fact is missing; NB: the second-hop fact is missing "
+                 "(going back to the KB finds nothing new there); NN: both are missing. The push is the one chosen in "
+                 "section 3 on the other KB (first-hop gap A, half S); 2va puts it on the turn after every search or "
+                 "read result and uses nothing about the question. Questions: those of half T that the saved run "
+                 "answered under condition 2, " + ", ".join(f"{c} {len(qs[c])} of {of[c]}" for c in ALL_CATS)
+                 + (" (the stage did not finish: a sample in a mixed order)" if part else "") + ". Accuracy: "
+                 + ("the judge's semantic score" if use_sem else
+                    "lenient in every row (the new conversations have no semantic score yet)") + ". Whole KB: the four "
+                 "categories weighted by how often they occur"
+                 + (" (" + ", ".join(f"{c} {pct(weights[c])}%" for c in ALL_CATS) + ")" if weights else
+                    " (no category counts: no whole-KB numbers)") + ".\n")
+        L.append("| row | " + " | ".join(f"{c} accuracy (%)" for c in ALL_CATS)
+                 + " | whole KB accuracy (%) | whole KB tool calls | whole KB searches |")
+        L.append("|---|" + "---|" * (len(ALL_CATS) + 3))
+        stats["tk"].update(n={c: len(qs[c]) for c in ALL_CATS}, of=of, measure="semantic" if use_sem else "lenient",
+                           acc={}, deltas={}, kb={}, calls={}, pushed={}, steps={})
+        for cond, what in TK_WHAT:
+            if not any(eps(c, cond) for c in cats):
+                continue
+            cells = [pct(mean(acc(e) for e in eps(c, cond))) if eps(c, cond) else "–" for c in ALL_CATS]
+            w = over(cond, acc)
+            L.append(f"| {what} | " + " | ".join(cells) + f" | {pct(w)} | "
+                     f"{num(over(cond, lambda e: float(e['n_tool_calls'])))} | "
+                     f"{num(over(cond, lambda e: float(e['_searches'])))} |")
+            stats["tk"]["acc"][cond] = dict(zip(ALL_CATS, cells), whole=pct(w))
+            stats["tk"]["calls"][cond] = num(over(cond, lambda e: float(e["n_tool_calls"])))
+        L.append("\n| contrast, same questions (pp, 95% CI) | what | " + " | ".join(ALL_CATS) + " | whole KB |")
+        L.append("|---|---|" + "---|" * (len(ALL_CATS) + 1))
+        for label, what, pair, minus in TK_DELTAS:
+            d = {c: delta(c, pair, minus, acc) for c in ALL_CATS}
+            if not any(d.values()):
+                continue
+            cells = [ci(d[c]) for c in ALL_CATS]
+            w = strat(d, weights) if full else "–"
+            L.append(f"| {label} | {what} | " + " | ".join(cells) + f" | {w} |")
+            stats["tk"]["deltas"][label] = dict(zip(ALL_CATS, cells), whole=w)
+        d = {c: delta(c, ("2va", "2h"), None, lambda e: float(e["n_tool_calls"])) for c in ALL_CATS}
+        stats["tk"]["d_calls"] = strat(d, weights, 1.0, 2) if full else "–"
+        L.append(f"\nTool calls over the whole KB, 2va − 2h on the same questions: {stats['tk']['d_calls']}.")
+        L.append("\nWhat the agent did. \"back to the KB\": looked the bridge up in the KB after a passage showed it "
+                 "(share of the conversations in which a passage showed it). In NN the lookup finds nothing.\n")
+        L.append("| row | NA: a passage showed the bridge (n) | NA: back to the KB (%) | NN: a passage showed the bridge (n) | "
+                 "NN: back to the KB (%) | KB lookups per conversation: " + " / ".join(ALL_CATS)
+                 + " | searches per conversation: " + " / ".join(ALL_CATS) + " |")
+        L.append("|---|---|---|---|---|---|---|")
+        for cond, what in TK_WHAT:
+            if not any(eps(c, cond) for c in cats):
+                continue
+            cells, kb = [], {}
+            for c in ("NA", "NN"):
+                found = [e for e in eps(c, cond) if e["_path"] is not None]
+                kb[c] = mean(e["_path"] == "kb" for e in found)
+                cells += [str(len(found)), pct(kb[c])]
+            L.append(f"| {what} | " + " | ".join(cells) + " | "
+                     + " / ".join(num(mean(float(e["_kb"]) for e in eps(c, cond))) for c in ALL_CATS) + " | "
+                     + " / ".join(num(mean(float(e["_searches"]) for e in eps(c, cond))) for c in ALL_CATS) + " |")
+            stats["tk"]["kb"][cond] = kb
+            stats["tk"]["steps"][cond] = {c: num(mean(float(e["n_tool_calls"]) for e in eps(c, cond))) for c in ALL_CATS}
+        pushed = {c: mean(float(e.get("push_n") or 0) for e in eps(c, "2va")) for c in ALL_CATS}
+        L.append("\nTurns with the push per conversation of 2va: "
+                 + ", ".join(f"{c} {num(pushed[c])}" for c in ALL_CATS)
+                 + " (where the agent never searches there is no such turn, and 2va is 2h).")
+        stats["tk"]["pushed"] = pushed
+
+    for n_, section in enumerate((section0, section1, section2, section3, section4, section5, section6, section7)):
         try:
             section()
         except Exception as ex:  # noqa: BLE001      (one table must not take the others down with it)
@@ -409,7 +564,10 @@ def report(run_dir, stats=None):
              "one that does not (2kt) should not. Section 4: the push counts only if it stands clear of the random and "
              "shuffled rows and the opposite push goes the other way. Section 5: a push that sends the model to the KB "
              "right after a miss is blunt, not a reminder. Section 6: 2h against the saved run shows what running here "
-             "instead of through vLLM changes; 2vt and 2va are read against 2h.")
+             "instead of through vLLM changes; 2vt and 2va are read against 2h. Section 7: 2va − 2h is what the push does on a "
+             "KB where nobody knows which fact is missing; NB is where going back to the KB cannot help, so a loss there "
+             "is the price of the push; the last two contrasts put it next to what the sentence did on the same "
+             "questions, each against its own no-push or no-sentence run.")
     md = "\n".join(L) + "\n"
     with open(os.path.join(d, "summary_inside.md"), "w", encoding="utf-8") as f:
         f.write(md)
@@ -517,6 +675,38 @@ def across(all_stats):
         L += [f"\n| Δ accuracy, same questions (pp, 95% CI): lenient; semantic | {head} |", "|---|" + sep]
         for k in (("2h", "2"), ("2vt", "2h"), ("2va", "2h"), ("2vt", "2rt"), ("2va", "2ra")):
             L.append(row(f"{k[0]} − {k[1]}", lambda s, k=k: f"{s['roll_deltas'][k][1]}; {s['roll_deltas'][k][2]}"))
+    if any(s.get("tk", {}).get("acc") for s in runs):
+        L += ["\n## 7. The same push on the train-only KB (gaps nobody made; half T)\n",
+              "NP nothing missing, NA first-hop fact missing, NB second-hop fact missing, NN both missing. 2h: run "
+              "here, no push; 2va: the push after every search or read result; 2, 2r, 2ra: the saved runs on the same "
+              "questions. Whole KB: the categories weighted by how often they occur. Differences on the same "
+              "questions (pp, 95% CI).\n",
+              f"| | {head} |", "|---|" + sep,
+              row("questions: " + " / ".join(ALL_CATS) + " (done of half T)",
+                  lambda s: " / ".join(f"{s['tk']['n'][c]} of {s['tk']['of'][c]}" for c in ALL_CATS)),
+              row("accuracy measure", lambda s: s["tk"]["measure"]),
+              row("whole KB accuracy (%): 2 / 2h / 2va / 2r / 2ra",
+                  lambda s: " / ".join(s["tk"]["acc"].get(c, {}).get("whole", "–") for c in ("2", "2h", "2va", "2r", "2ra"))),
+              row("whole KB tool calls: 2h / 2va; Δ", lambda s: f"{s['tk']['calls']['2h']} / {s['tk']['calls']['2va']}; "
+                                                               f"{s['tk']['d_calls']}")]
+        for label, what, _, _ in TK_DELTAS:
+            L.append(row(f"Δ whole KB, {label}: {what}", lambda s, k=label: s["tk"]["deltas"][k]["whole"]))
+        for c in ALL_CATS:
+            L.append(row(f"{c} accuracy (%): 2h / 2va; Δ 2va − 2h",
+                         lambda s, c=c: f"{s['tk']['acc']['2h'][c]} / {s['tk']['acc']['2va'][c]}; "
+                                        f"{s['tk']['deltas']['2va − 2h'][c]}"))
+        L.append(row("NB, for comparison: Δ 2r − 2; Δ 2ra − 2 (saved)",
+                     lambda s: f"{s['tk']['deltas']['2r − 2']['NB']}; {s['tk']['deltas']['2ra − 2']['NB']}"))
+        for c in ("NA", "NN"):
+            L.append(row(f"{c}: back to the KB after a passage showed the bridge (%): 2h → 2va (saved 2r / 2ra)",
+                         lambda s, c=c: f"{pct(s['tk']['kb']['2h'][c])} → {pct(s['tk']['kb']['2va'][c])} "
+                                        f"({pct(s['tk']['kb'].get('2r', {}).get(c))} / "
+                                        f"{pct(s['tk']['kb'].get('2ra', {}).get(c))})"))
+        L.append(row("tool calls per conversation, " + " / ".join(ALL_CATS) + ": 2h → 2va",
+                     lambda s: " / ".join(s["tk"]["steps"]["2h"][c] for c in ALL_CATS) + " → "
+                               + " / ".join(s["tk"]["steps"]["2va"][c] for c in ALL_CATS)))
+        L.append(row("turns with the push per conversation of 2va: " + " / ".join(ALL_CATS),
+                     lambda s: " / ".join(num(s["tk"]["pushed"][c]) for c in ALL_CATS)))
     return "\n".join(L) + "\n"
 
 
@@ -526,7 +716,12 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--brief", action="store_true")
     ap.add_argument("--examples", type=int, default=0, help="print this many example replies per model")
+    ap.add_argument("--trainkb-data-dir", default="data_wiki18_trainkb",
+                    help="data dir of scripts/prepare_trainkb.py (category counts for the whole-KB numbers of section 7)")
     a = ap.parse_args()
+    weights = None
+    if any(os.path.exists(os.path.join(r, TK_DIR, "episodes.jsonl")) for r in a.runs):
+        weights = load_weights(a.trainkb_data_dir)
     all_stats = []
     for r in a.runs:
         if not os.path.exists(os.path.join(r, "inside", "points.jsonl")):
@@ -534,11 +729,14 @@ def main():
             continue
         all_stats.append({})
         try:
-            md = report(r, all_stats[-1])
+            md = report(r, all_stats[-1], weights)
         except Exception as ex:  # noqa: BLE001
             print(f"[inside] the report of {r} could not be built: {type(ex).__name__}: {ex}")
             continue
         print(md if not a.brief else f"[inside] wrote {os.path.join(r, 'inside', 'summary_inside.md')}")
+        if a.brief and "\n## 7." in md:          # the tables of the whole-KB stage are short: printed in full
+            end = md.find("\nReading. ")
+            print(f"### {os.path.basename(r.rstrip('/'))}" + md[md.index("\n## 7."):end if end > 0 else len(md)])
         if a.examples:
             try:
                 print(examples(r, a.examples))

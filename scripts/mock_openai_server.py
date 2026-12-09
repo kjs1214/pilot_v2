@@ -16,9 +16,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from kbgap.text import norm  # noqa: E402
+from kbgap.text import norm, strip_paren  # noqa: E402
 from kbgap.judge import ANSWER_SYSTEM, JUDGE_SYSTEM, REL_SYSTEM  # noqa: E402
-from kbgap.oracle import OracleLLM  # noqa: E402
+from kbgap.oracle import FACT_RE, OracleLLM, fill_reply  # noqa: E402
+from kbgap.prompts import FILL_SYSTEM  # noqa: E402
 from kbgap.pipeline import read_jsonl  # noqa: E402
 from kbgap.variants import Instance  # noqa: E402
 
@@ -26,13 +27,18 @@ CB_RE = re.compile(r"Question: (.*)\nAnswer:\s*$", re.S)
 
 
 def build(data_dir):
-    by_question, by_probe = {}, {}
+    by_question, by_probe, by_fact = {}, {}, {}
     for row in read_jsonl(os.path.join(data_dir, "instances.jsonl")):
         inst = Instance.from_dict(row)
         by_question.setdefault(inst.question, inst)       # the gold chain is the same for every variant
         for q in inst.probes or [inst.probe]:
             by_probe[q] = inst
-    return by_question, by_probe
+        (x, r1, d), (_, r2, y) = inst.t1, inst.t2        # chain facts by name: step 4 of kb_fill sees no question
+        for names, rel, value in (((x, inst.title0), r1, d), ((d, inst.title1), r2, y)):
+            for n in names:
+                if n:
+                    by_fact.setdefault((norm(strip_paren(n)), rel), value)
+    return by_question, by_probe, by_fact
 
 
 def main():
@@ -41,7 +47,7 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--name", default="mock")
     a = ap.parse_args()
-    by_question, by_probe = build(a.data_dir)
+    by_question, by_probe, by_fact = build(a.data_dir)
     oracle = OracleLLM()
     if os.environ.get("MOCK_POLICY") == "lazy":        # for scripts/inside.sh: next moves of both kinds
         from inside_fake import LazyOracle
@@ -50,6 +56,10 @@ def main():
     def reply(messages):
         if messages and messages[0]["content"] in (JUDGE_SYSTEM, REL_SYSTEM):
             return "yes"
+        if messages and messages[0]["content"] == FILL_SYSTEM:        # step 4 of kb_fill: the gold value, if shown
+            m = FACT_RE.search(messages[-1]["content"])
+            value = by_fact.get((norm(strip_paren(m.group(1))), m.group(2))) if m else None
+            return fill_reply(messages[-1]["content"], value)
         if messages and messages[0]["content"] == ANSWER_SYSTEM:      # same answer if one contains the other
             body = messages[-1]["content"]
             gold = norm(body.split("Reference answer:")[1].split("\n")[0])

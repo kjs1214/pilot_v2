@@ -147,6 +147,7 @@ def load_run(run_dir, S, by_q):
             else:
                 e["_path"], e["_lookup"], e["_at"] = None, None, None
                 e["_searches"] = sum(n == "search" for n, _, _ in acts)
+            e["_searches"] += e.get("fill_searches") or 0        # searches made inside kb_fill / by find (conditions 4*)
             results = [o for n, _, o in acts if n in ("search", "read") and o.startswith("Observation:")]
             e["_results"], e["_noted"] = len(results), sum("\n\nNote: " in o for o in results)
             golds, _, _ = S.gold_for(e, by_q)
@@ -222,6 +223,11 @@ def whole_section(by, weights):
         L.append(f"| {c} | " + " | ".join(pct(mean(best(e) for e in by[(cat, c)])) for cat in ALL_CATS)
                  + f" | {pct(whole(by, c, weights, best))} | {pct(whole(by, c, weights, em))} | "
                  f"{whole(by, c, weights, calls):.2f} | {whole(by, c, weights, lambda e: float(e['_searches'])):.2f} |")
+    sizes = {c: tuple(len(by[(cat, c)]) for cat in ALL_CATS) for c in conds}
+    if len(set(sizes.values())) > 1:        # e.g. scripts/fill.sh runs its conditions on the first 100 questions
+        L.append("\nThe rows above are NOT on the same questions (questions per category: "
+                 + "; ".join(f"{c} {'/'.join(map(str, n))}" for c, n in sizes.items())
+                 + "). scripts/fill_report.py compares the conditions on the questions they share.")
     pairs = [(c2, c1) for c2, c1 in CONTRASTS if c2 in conds and c1 in conds]
     if pairs:
         L += ["\nSame questions (pp or calls, 95% CI; resampled within each category).\n",

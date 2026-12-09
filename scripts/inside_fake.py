@@ -119,12 +119,16 @@ class FakeEngine:
         self.log(f"[inside] MOCK_LLM: a scripted stand-in for {model_name} ({self.n_layers} layers, width {self.d})")
 
     def attach(self, data_dir):
+        """Questions of a data dir. Called again for the train-only KB (stage 6): its questions are added;
+        the chain of a question (all the policy reads from the instance) is the same in every data dir."""
         from kbgap.pipeline import read_jsonl
         from kbgap.variants import Instance
         for row in read_jsonl(os.path.join(data_dir, "instances.jsonl")):
             inst = Instance.from_dict(row)
             if (inst.variant, inst.rmode) == ("A", "R+"):
                 self.by_question[inst.question] = inst
+            elif inst.rmode == "R+":
+                self.by_question.setdefault(inst.question, inst)
 
     # -- prompts: a row is the prompt's index, repeated to about the length it would have in tokens
     def render(self, messages):

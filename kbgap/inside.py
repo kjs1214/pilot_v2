@@ -335,8 +335,8 @@ class HFChat:
     """llm.chat() for episodes that run in worker threads. serve() answers the pending calls in batches from
     the thread that owns the model. A call whose meta has push=True gets the vector for that turn."""
 
-    def __init__(self, engine: Engine, max_tokens: int = 768, steer=None, wait: float = 2.0):
-        self.engine, self.max_tokens, self.steer, self.wait = engine, max_tokens, steer, wait
+    def __init__(self, engine: Engine, max_tokens: int = 768, steer=None, wait: float = 2.0, gap: float = 0.3):
+        self.engine, self.max_tokens, self.steer, self.wait, self.gap = engine, max_tokens, steer, wait, gap
         self.q: queue.Queue = queue.Queue()
         self._tok_lock = threading.Lock()        # the tokenizer is used by one thread at a time
         self.n_calls = self.n_batches = self.n_pushed = 0
@@ -353,11 +353,17 @@ class HFChat:
             raise req.error
         return req.text
 
-    def serve(self, active) -> None:
-        """Runs until active() is 0 and nothing is pending. active(): episodes still running; a batch is
-        started when each of them is waiting for a reply (or after `wait` seconds)."""
+    def serve(self, active, until=None) -> None:
+        """Answers the pending calls in batches. Returns when active() is 0 and nothing is pending, or once
+        the time `until` has passed (calls pending then stay in the queue for the next serve()).
+        active(): the number of episodes still running - it must not be used to make serve() come back
+        (a 0 from it while calls keep coming would mean batches of one). A batch is started when each
+        running episode is waiting for a reply, when no further call has come in for `gap` seconds (the
+        others are still busy with a tool), or `wait` seconds after the batch's first call."""
         eng = self.engine
         while True:
+            if until is not None and time.time() >= until:
+                return
             n_active = active()
             if n_active == 0 and self.q.empty():
                 return
@@ -365,13 +371,14 @@ class HFChat:
                 batch = [self.q.get(timeout=0.2)]
             except queue.Empty:
                 continue
-            deadline = time.time() + self.wait
+            first = last = time.time()
             while len(batch) < min(max(active(), 1), eng.max_batch * 4):
-                left = deadline - time.time()
-                if left <= 0:
+                now = time.time()
+                if now - first >= self.wait or now - last >= self.gap:
                     break
                 try:
-                    batch.append(self.q.get(timeout=min(left, 0.05)))
+                    batch.append(self.q.get(timeout=0.02))
+                    last = time.time()
                 except queue.Empty:
                     continue
             try:

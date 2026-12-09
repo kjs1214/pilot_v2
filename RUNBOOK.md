@@ -470,7 +470,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 
 train-only KB에서 `2rt`는 다리를 KB 이름이나 위키백과 문서 제목으로 알아본다(그 보고서가 다리를 찾는 방식과 같다).
 
-### 모델 안의 값 읽기와 밀기: `scripts/inside.sh` (v5.8, 지시문은 그대로)
+### 모델 안의 값 읽기와 밀기: `scripts/inside.sh` (v5.8~v5.9, 지시문은 그대로)
 
 끝난 대화(빈칸 A)를 다시 읽혀 숨은 상태를 꺼내고, 방향 하나를 더해 다음 걸음이 바뀌는지 본다. 새 프롬프트는 없다.
 모델은 vLLM이 아니라 transformers로 직접 올린다(끝의 의미 채점만 vLLM). `cause.sh`·`detour.sh`의 조건이 끝나 있어야 한다.
@@ -478,12 +478,25 @@ train-only KB에서 `2rt`는 다리를 KB 이름이나 위키백과 문서 제�
 
 - **A (모델마다, 단계 1~4):** 상태 꺼내기 → 방향 만들기 → 층과 크기 고르기(절반 S) → 고른 밀기 확인(절반 T).
 - **B (단계 5):** 고르기에서 KB 조회가 20%p 이상 늘어난 모델만, 대화 전체를 밀기와 함께 돌린다(`2h`, `2vt`, `2va`). 검색 서버가 이때 뜬다.
+- **D (단계 6, v5.9):** B와 같은 모델로, 같은 밀기를 train만으로 만든 KB(`remind.sh`의 네 갈래 `NP NA NB NN`)에서 돌린다.
+  `2h`(안 밀기)와 `2va`(모든 검색·정독 결과 직후 밀기) 두 가지. 문항은 저장된 조건 `2`가 푼 것 중 절반 T(갈래마다 150개쯤).
+  저장된 `2`·`2r`·`2ra`와 같은 문항에서 견주어, 되돌아가도 소용없는 `NB`에서 밀기가 치르는 값과 KB 전체에서의 득실을 본다.
+  결과는 `runs/<모델>-w18/inside_tk/`, 표는 `summary_inside.md` 7절. `INSIDE_NO_TK=1`이면 뺀다.
 - **C:** 새 대화의 의미 채점(주 모델, vLLM), 보고서.
-- **순서:** `INSIDE_MODELS`(기본 Qwen3-14B, phi-4, Qwen3-32B)의 A → 그 모델들의 B → 시간이 남으면 `INSIDE_LATER`(기본 Qwen2.5-32B)의 A, B.
+- **순서:** `INSIDE_MODELS`(기본 Qwen3-14B, phi-4, Qwen3-32B)의 A → 그 모델들의 B → 그 모델들의 D → 시간이 남으면
+  `INSIDE_LATER`(기본 Qwen2.5-32B)의 A, B, D.
 - **시간:** 시작한 지 `INSIDE_BUDGET_H`(기본 10.5)시간 안에 끝나지 않을 단계는 시작하지 않는다(Job 한도 12시간, 나머지는 C의 몫).
-  그런 단계는 끝의 목록에 `PARTIAL`로 찍힌다. 같은 명령으로 다시 올리면 남은 것만 돈다.
+  그런 단계는 끝의 목록에 `PARTIAL`로 찍힌다. 같은 명령으로 다시 올리면 남은 것만 돈다. D만 예외로, 10분 넘게 남았으면
+  시작해서 시간이 되는 만큼 돈다. 네 갈래를 번갈아 가며 돌리므로 중간에 끊겨도 갈래마다 비슷한 수의 표본이 남고,
+  7절 첫 줄에 "몇 개 중 몇 개"가 찍힌다.
+- **끝의 단계 목록:** `OK`, `PARTIAL`(시간이 모자라 멈춤: 다시 올리면 이어서 돈다), `SKIPPED`(돌릴 수 없었음: 저장된 대화와 지시문이
+  다르거나 train만으로 만든 KB 실행이 없는 경우로, 다시 올려도 그대로이니 그 단계의 `[inside]` 줄에서 이유를 본다), `FAILED`(오류).
+- **v5.9.1:** 대화 전체 단계(B, D)가 1분이 지나면 답을 하나씩만 만들던 버그를 고쳤다(v5.8 Job에서 답 2,017번에 묶음 1,930개).
+  결과는 그대로이고 걸리는 시간만 줄어든다.
+- **v5.8로 이미 돌린 뒤라면:** 같은 명령으로 다시 올린다. A와 B는 파일을 찾아 건너뛰고(모델을 올리는 몇 분씩은 든다) D와 C만 돈다.
 
-VESSL Job(설정은 앞과 같다. 세 모델 기준 8시간 안팎으로 예상하지만 처음 도는 종류라 어긋날 수 있다):
+VESSL Job(설정은 앞과 같다. 세 모델 기준 A·B 8시간 안팎, D는 14B급 모델당 1시간 안쪽·32B 2시간쯤으로 예상하지만 처음 도는
+종류라 어긋날 수 있다. 한 번에 다 못 끝내면 같은 명령으로 한 번 더 올린다):
 
 ```bash
 bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/inside.sh'
@@ -502,13 +515,55 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | 4절 push / opposite / random / shuffled | 밀기만 오르고, 반대로 밀면 내려가고, 무작위·섞은 방향은 안 밀기와 비슷해야 "그 방향"의 효과다 |
 | 5절 빈칸 직후 | 밀어도 검색 비율이 유지되면 필요한 때만 듣는 밀기이고, KB 조회로 바뀌면 아무 때나 KB로 보내는 무딘 밀기다 |
 | 6절 `2h` | 저장된 조건 `2`와 비슷해야 한다(같은 대화를 다른 실행기로 돌린 것). `2vt`, `2va`는 `2h`와 견주고, `2rt`, `2ra`(문장)와 나란히 본다 |
+| 7절 (D) | train만으로 만든 KB. `2h − 2`는 실행기 차이(0에 가까워야 한다). `2va − 2h`가 밀기의 효과: `NA`에서 오르고, `NP`는 그대로이고, `NB`에서 내려가는 만큼이 밀기의 값이다. `whole KB` 칸은 네 갈래를 나오는 비율로 가중한 것. 마지막 두 줄 `(2va − 2h) − (2r − 2)`, `(2va − 2h) − (2ra − 2)`는 같은 문항에서 밀기의 득실에서 문장의 득실을 뺀 것으로, 구간이 0 위면 밀기가 문장보다 낫다. 정답률은 의미 채점이 끝나기 전에는 모든 줄이 lenient로 찍힌다(첫 줄에 어느 쪽인지 적힌다) |
 
 설정을 바꿀 때: `INSIDE_MODELS="Qwen/Qwen3-14B"`(모델 고르기), `INSIDE_LATER=""`(나중 묶음 없애기),
 `INSIDE_ARGS="--n-sweep 40"`(`scripts/inside.py`에 그대로 넘어간다), `NO_RESCORE=1`(의미 채점 생략).
 파일은 `runs/<모델>-w18/inside/`에 쌓인다: `points.jsonl`(순간 목록), `directions.npz`·`proj.npz`(방향, 방향 위의 위치),
 `states.npy`(밀기를 시도한 층의 상태), `gen.jsonl`(설정별 다음 걸음), `selected.json`(고른 설정과 고르기 표),
-`episodes.jsonl`(밀기와 함께 돌린 대화), `summary_inside.md`.
+`episodes.jsonl`(밀기와 함께 돌린 대화), `summary_inside.md`. 단계 6의 대화는 `runs/<모델>-w18/inside_tk/episodes.jsonl`
+(의미 채점은 같은 폴더의 `semantic.jsonl`).
 저장된 대화가 바뀌어 순간 목록이 달라지면 앞의 파일은 `*.old-<시각>`으로 옮기고 처음부터 다시 만든다.
 
 CPU에서 흐름만 점검할 때는 `MOCK_LLM=1 MOCK_POLICY=lazy`로 가짜 실행 결과를 만든 뒤 `MOCK_LLM=1 bash scripts/inside.sh`를
 돌린다(`scripts/inside_fake.py`의 가짜 모델. 숫자에 뜻은 없다).
+
+### 부족한 사실을 절차로 채우기: `scripts/fill.sh` (프롬프트 v5.10)
+
+조건 `4`·`4u`·`4p`를 더한다(앞선 조건의 지시문은 그대로). `remind.sh`가 끝나 있어야 한다(train만으로 만든 KB의 문항 선택과
+`2`·`2r`·`2ra` 에피소드를 쓴다). 끝난 에피소드는 건너뛴다. **다른 Job과 동시에 돌리지 않는다.**
+
+- **돌리는 것:** 주 모델(Qwen3-32B), train만으로 만든 KB의 네 갈래 `NP NA NB NN`, 갈래마다 앞 100문항 × 조건 `1`·`3`·`G`·`4p`·`4u`·`4`
+  (2,400 에피소드). 앞 100문항은 `remind.sh`가 쓴 300문항의 앞부분이라, 저장된 `2`·`2r`·`2ra`와 같은 문항에서 견준다.
+- **남겨 두는 것:** 갈래마다 나머지 200문항. 절차와 지시문을 굳힌 뒤 한 번에 돌린다(`FILL_N=300`).
+- **기준(돌리기 전에 정함):** 주 모델, KB 전체(네 갈래를 나오는 비율로 가중), 같은 문항에서 `4 − 2r`.
+  정답률 +5.0%p 이상이고 도구 호출 +1.00 이내면 `GO`, 정답률 +3.0%p 미만이면 `STOP`, 그 밖은 `DISCUSS`.
+- **단계:** 1 검색 서버 → 2 주 모델 에피소드 → 3 다른 모델(`OTHER_MODELS`, 기본은 없음) → 4 새 에피소드의 의미 채점 → 대화 4개와 보고서.
+
+VESSL Job(설정은 앞과 같다. 예상 2~3시간: 12월 8일 Job에서 주 모델의 train-only KB 1,200 에피소드가 69분이었고, 여기서는 2,400 에피소드에 `kb_fill` 안의 읽기·판정 호출이 더해진다. `OTHER_MODELS`를 주면 모델마다 그만큼 더 걸린다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/fill.sh'
+```
+
+로그 끝에서부터 읽는다. 보고서(`runs/fill_summary.md`) 앞에 주 모델의 대화 4개가 찍힌다(`4`의 `NA` 하나, `4`가 틀린 `NN`·`NB` 하나씩, `4p`의 `NA` 하나).
+대화 머리의 `kb_fill:` 줄에 그 호출의 검색어와 검색마다의 결과가 나온다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| 3절 `VERDICT` | 미리 정한 기준의 판정. 점 추정으로 판정하고 구간은 참고용이다. `Provisional`이 붙으면 의미 채점이 덜 됐거나 갈래 비율 파일이 없는 것이니 채점을 마치고 다시 본다 |
+| 1절 | 같은 문항에서 조건별 정답률(갈래별, KB 전체), unknown·틀린 답 비율, 문항당 도구 호출·검색·모델 호출·프롬프트 글자 수. `1`→`2`→`3`→`4`가 "그대로 / 검색만 / 규칙으로 보완 / 절차로 보완"이다 |
+| 2절 `4 − 4p`, `4p − 2r` | 이득이 어디서 오는지. `4p − 2r`은 빈칸 이름으로 만든 검색어의 몫, `4 − 4p`는 문단 대신 KB 한 줄을 돌려준 몫(읽기·확인·쓰기 포함) |
+| 2절 `4 − 4u` | 확인(순서 5)을 뺐을 때와의 차이. 답을 찾을 수 있는 문항만 있는 여기서는 확인이 정답률을 깎을 수도 있다. 확인의 쓸모는 찾을 수 없는 문항(R-)에서 따로 본다 |
+| 4절 | `kb_fill` 호출이 어떻게 끝났나(넣음 / 이미 있음 / 못 찾음 / 같은 호출 반복), 몇 번째 검색에서 찾았나. `NP`에서 호출이 0에 가까워야 "없는 것만 채운다"가 맞다 |
+| 5절 | 빠진 사실마다: 에이전트가 그 사실을 짚었나 → 그 사실을 말하는 문단이 검색에 걸렸나 → 넣었나 → 값이 맞나. 어디서 새는지가 여기서 보인다 |
+| 6절 | 검색 한 번마다의 결과. "the model said none"이 많으면 검색이, "refused"가 많으면 확인이 병목이다 |
+| 7절 | 첫 사실을 넣은 직후 다리를 KB에서 조회했나. 조건 `2`에서 안 되던 것이 여기서 되는지 본다 |
+| 8절 | 실패 예시(문단은 걸렸는데 못 넣음 / 맞는 값을 확인이 거절 / 틀린 값을 넣음). 지시문을 고칠 때 먼저 본다 |
+
+설정을 바꿀 때: `FILL_N=300`(전 문항), `FILL_CONDS="4"`(돌릴 조건), `OTHER_MODELS="Qwen/Qwen3-14B microsoft/phi-4"`(다른 모델도),
+`FILL_METHOD`·`FILL_BASELINE`·`FILL_REPORT_CONDS`(견줄 조건), `REPORT_ONLY=1`(돌리지 않고 보고서만 다시), `NO_SHOW=1`(대화 생략).
+지시문을 고치게 되면 조건 이름을 새로 붙인다(예: `4b`). 끝난 `4`의 에피소드는 지우지 않고 남겨, 고치기 전 결과도 기록에 남는다.
+
+CPU에서 흐름만 점검: `MOCK_LLM=1 FILL_N=20 bash scripts/fill.sh`(가짜 모델은 정답 사슬을 읽으므로 숫자와 판정에 뜻은 없다).
+`bash scripts/run_all.sh oracle`의 점검 목록에도 `4`·`4u`·`4p`가 들어 있다.
