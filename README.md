@@ -158,6 +158,7 @@ KB가 문항을 잘못 이끌 수 있는 경우는 뺀다(질문의 이름이 �
 | `4u` | `4`와 같음(지시문도 같음) | 순서 5의 확인만 뺀 것. 확인이 막는 것과 치르는 값 |
 | `4p` | `kb_lookup`, `find`, `read` | 순서 1~3만. 같은 검색을 하되 문단을 그대로 돌려준다(지시는 `2r`의 문장 포함). `4 − 4p`는 같은 검색에서 "KB 한 줄" 대 "문단", `4p − 2r`은 빈칸 이름으로 만든 검색어 대 에이전트가 쓴 검색어 |
 | `4un` | `4u`와 같음 | `4u`의 지시문에서 마지막 문장 "Answer only from facts that are in the KB."만 뺀 것(v5.11). `2r`·`4p`에는 없는 문장이라, `4un − 4p`가 지시문 차이 없이 "절차 대 문단"이고 `4u − 4un`이 그 문장의 몫이다 |
+| `4ug` · `4uv` · `4ugv` | `4u`와 같음 | 상한 사다리(v5.12). `4ug`는 빠진 사실의 이름을 지시문에 알려 준다(두 번째 홉의 주어는 다리라서 "(X의 r1)"로만). `4uv`는 `kb_fill`이 빠진 사실을 맞게 부르면 검색 없이 정답 값을 넣는다. `4ugv`는 둘 다. `4ug − 4u`가 이름 대기의 몫, `4uv − 4u`가 검색·읽기의 몫이다 |
 
 `kb_fill` 안의 검색은 한 번에 도구 호출 한 번으로 센다(세 번 검색하면 3). 그래서 도구 한도 15번과 "문항당 도구 호출"은
 다른 조건과 같은 단위다. 모델 호출 수(에이전트 턴 + 순서 4 + 순서 5의 판정)와 프롬프트 글자 수는 따로 적는다.
@@ -210,6 +211,7 @@ bash scripts/extend.sh       # 통제 0p + 안 돌린 모델의 원인 조건, t
 bash scripts/control.sh      # "돌아가라"의 통제: 2s 2r2 2k2 2n 0n, train-only KB의 2s, 두 번째 판정 모델
 bash scripts/fill.sh         # 부족한 사실을 절차로 채우기: train-only KB에서 1 3 G 4p 4u 4 → summary_fill.md
 bash scripts/verify4u.sh     # 4u 확인: 파일럿에 안 쓴 문항, 네 모델 × 4u 4un 4p (+시간이 남으면 4) → verify4u_summary.md
+bash scripts/baselines.sh    # 공개 방법(Search-R1·MIGRES·GoG·DoM, 원본 코드)과 4u의 상한 사다리, 설계 점검 셋 → baselines_summary.md (먼저 DRY=1)
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다.
@@ -268,6 +270,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | `scripts/rescore.py` · `judge_agreement.py` | 의미 채점, 두 판정 모델의 일치율 |
 | `kbgap/inside.py` · `scripts/inside.py` · `inside_report.py` | 숨은 상태 읽기와 밀기(transformers), 단계 실행, 요약 표 |
 | `scripts/inside_fake.py` | 위 흐름을 CPU에서 점검하는 가짜 모델(`MOCK_LLM=1`) |
-| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` · `control.sh` · `detour.sh` · `remind.sh` · `inside.sh` · `fill.sh` | 실행 배치 |
+| `kbgap/baselines/` · `scripts/run_baselines.py` · `baselines_report.py` | 공개 방법을 원본 코드 그대로 우리 환경에 연결하는 어댑터, 실행, 보고서. 원본 코드는 `scripts/baselines_fetch.sh`가 저장소 밖(`$WORK/baselines_src`)에 고정 커밋으로 받는다 |
+| `scripts/night_rq.sh` · `add_2r.sh` · `final.sh` · `cause.sh` · `extend.sh` · `control.sh` · `detour.sh` · `remind.sh` · `inside.sh` · `fill.sh` · `verify4u.sh` · `baselines.sh` | 실행 배치 |
 
 이전 실험(2Wiki 문단 + BM25 환경의 조건 사다리, 두 단계 설계)과 세부 절차는 `RUNBOOK.md`에 있다.

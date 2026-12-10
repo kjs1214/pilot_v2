@@ -20,6 +20,12 @@ one; --exclude-qids FILE leaves out the questions listed there (the pilot questi
 the questions that have an episode under that condition already; --heldout-out FILE writes the list that is
 run (the report reads the same file); --plan-only stops after writing it (no model call). --deadline EPOCH
 starts no episode after that time: the rest is left for the same command to run later.
+
+Baseline runs (scripts/baselines.sh): --only-qids FILE runs the questions listed there (the held-out list), in its
+order; --limit-per-cat N keeps the first N of each category (the questions the published methods run on). --unfiltered selects without any filter of stage 1: the first --n
+candidates per category of the seeded shuffle, whether or not the model answers them closed-book, a passage is
+judged to state the facts or the full KB is answered right (a design check: does the selection favour a method?).
+Use its own --out; the candidate passages stand in for the judged ones in stated_pids.
 """
 import argparse
 import dataclasses
@@ -121,7 +127,34 @@ def select_one(ws, ref_kb, llm, side, qid, args):
     return rec
 
 
+def unfiltered(ws, side, args):
+    """--unfiltered: the first n candidates of each category, no filter (no model call)."""
+    path = os.path.join(args.out, "selection.jsonl")
+    done = {r["qid"]: r for r in read_jsonl(path)}
+    excluded = dev_qids(args.ref_data_dir, args.exclude_seeds, args.exclude_n) if args.exclude_seeds else set()
+    selected, new = [], []
+    for cat in args.cats:
+        cands = sorted(q for q, s in side.items() if s["cat"] == cat and (cat, "R+") in ws.instances.get(q, {}))
+        random.Random(args.seed).shuffle(cands)
+        cands = [q for q in cands if q not in excluded][:args.n]
+        for q in cands:
+            if q not in done:
+                inst, row = ws.instances[q][(cat, "R+")], side[q]
+                done[q] = {"qid": q, "cat": cat, "question": inst.question, "answer": inst.answer,
+                           "stated_pids": {"hop1": list(row["src1"])[:args.judge_candidates],
+                                           "hop2": list(row["src2"])[:args.judge_candidates]},
+                           "accepted": True, "reason": "unfiltered"}
+                new.append(done[q])
+            selected.append(done[q])
+        print(f"[select] {cat}: {len(cands)} unfiltered questions (seed {args.seed})", flush=True)
+    if new:
+        write_jsonl(path, new, mode="a")
+    return selected
+
+
 def stage1(ws, ref_kb, llm, side, args):
+    if args.unfiltered:
+        return unfiltered(ws, side, args)
     path = os.path.join(args.out, "selection.jsonl")
     done = {r["qid"]: r for r in read_jsonl(path)}
     excluded = dev_qids(args.ref_data_dir, args.exclude_seeds, args.exclude_n) if args.exclude_seeds else set()
@@ -295,6 +328,10 @@ def main():
     ap.add_argument("--min-heldout", type=int, default=0,
                     help="with --plan-only: exit code 3 if a category has fewer questions than this")
     ap.add_argument("--deadline", type=float, default=0.0, help="unix time after which no episode is started")
+    ap.add_argument("--limit-per-cat", type=int, default=0, help="run the first N questions of each category only")
+    ap.add_argument("--only-qids", default=None,
+                    help="JSON file with a qid list (e.g. heldout_verify.json): run these, in its order")
+    ap.add_argument("--unfiltered", action="store_true", help="select without the filters of stage 1 (design check)")
     args = ap.parse_args()
     args.cats = [c.strip() for c in args.cats.split(",") if c.strip()]
     args.conds = parse_conds(args.conds)
@@ -330,6 +367,20 @@ def main():
     selected = stage1(ws, ref_kb, llm, side, args)
     print(f"[select] using {len(selected)} questions", flush=True)
     selected = heldout(args, selected)
+    if args.only_qids:
+        with open(args.only_qids, encoding="utf-8") as f:
+            obj = json.load(f)
+        order = {q: i for i, q in enumerate(obj["qids"] if isinstance(obj, dict) else obj)}
+        selected = sorted((s_ for s_ in selected if s_["qid"] in order), key=lambda s_: order[s_["qid"]])
+        print(f"[heldout] --only-qids {args.only_qids}: {len(selected)} questions", flush=True)
+    if args.limit_per_cat:
+        kept, count = [], {}
+        for sel in selected:
+            if count.get(sel["cat"], 0) < args.limit_per_cat:
+                kept.append(sel)
+                count[sel["cat"]] = count.get(sel["cat"], 0) + 1
+        print(f"[heldout] --limit-per-cat {args.limit_per_cat}: {count}", flush=True)
+        selected = kept
     if args.plan_only:
         low = [c for c in args.cats if sum(s["cat"] == c for s in selected) < args.min_heldout]
         if low:

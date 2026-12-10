@@ -105,7 +105,7 @@ case "$PHASE" in
     rm -rf "$RUNS_DIR/_oracle"
     "$PY" scripts/run_pilot.py --data-dir "$DATA_DIR" --out "$RUNS_DIR/_oracle" --oracle \
       --n "${N_ORACLE:-30}" --rmodes R+,R- --workers 4 --batch 32 --save-messages \
-      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s0v,s1,s2,4,4u,4un,4p > "$LOG_DIR/oracle_run.log" 2>&1 \
+      --conditions 1,2,2p,3,3h,G,kN,kO,kV,kP,kH,kG,s0,s0v,s1,s2,4,4u,4un,4p,4ug,4uv,4ugv > "$LOG_DIR/oracle_run.log" 2>&1 \
       || { tail -n 30 "$LOG_DIR/oracle_run.log"; exit 1; }
     "$PY" scripts/analyze.py "$RUNS_DIR/_oracle" > /dev/null
     "$PY" scripts/selfcheck.py "$RUNS_DIR/_oracle" --data-dir "$DATA_DIR"

@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.11"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); this version: adds 4un (others unchanged; scripts/verify4u.sh)
+PROMPT_VERSION = "v5.12"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); this version: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -237,6 +237,48 @@ RULES["4p"] = ("The KB may be incomplete. Look up the KB first. If it lacks a fa
                "you what you need, call find again, read a passage in full, or try another name for the subject; "
                "answer \"unknown\" only after you have tried. " + BACK_SENTENCE)
 
+# The oracle ladder of 4u (scripts/baselines.sh): how far 4u is from what it reaches when one of its two
+# jobs is done for it. Same tools, rules and budget as 4u.
+#   4ug : + the names of the missing chain facts, in the system prompt. A missing second-hop fact is named
+#         without its subject, which is the bridge ("(the mother of X) | place of burial | ?"), so the hint
+#         locates the gaps and gives away no value.
+#   4uv : + a kb_fill that names a missing chain fact (subject and relation match) adds its gold value, with
+#         one of the passages judged at selection to state it as the source; no search is made.
+#   4ugv: both. 4ug - 4u is what naming costs; 4uv - 4u what searching and reading cost; 4ugv is the ceiling.
+CONDITIONS.update({
+    "4ug": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=False,
+                oracle_name=True),
+    "4uv": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=False,
+                oracle_value=True),
+    "4ugv": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="kb", verify=False,
+                 oracle_name=True, oracle_value=True),
+})
+for _c in ("4ug", "4uv", "4ugv"):
+    RULES[_c] = _FILL
+MISSING_HOPS = {"NP": (), "NA": (1,), "NB": (2,), "NN": (1, 2)}
+
+
+def missing_chain_facts(inst) -> list[tuple]:
+    """[(hop, (s, r, o))] of the chain facts the agent's KB lacks: by category on the train-only KB, the
+    instance's own gap for the deletion variants."""
+    hops = MISSING_HOPS.get(inst.variant)
+    if hops is None:
+        return [(inst.fact_hop, (inst.gap_subject, inst.gap_relation, inst.gold_fill))]
+    return [(h, tuple(inst.t1) if h == 1 else tuple(inst.t2)) for h in hops]
+
+
+def oracle_name_text(inst) -> str:
+    x, r1, _ = inst.t1
+    facts = [f"{s if h == 1 else f'(the {r1} of {x})'} | {r} | ?" for h, (s, r, _o) in missing_chain_facts(inst)]
+    if not facts:
+        return "Hint: every fact you need is in the KB."
+    if len(facts) == 1:
+        return (f"Hint: exactly one fact you need is missing from the KB: {facts[0]}. "
+                "Every other fact you need is in the KB.")
+    return (f"Hint: these facts you need are missing from the KB: {' and '.join(facts)}. "
+            "Every other fact you need is in the KB.")
+
+
 # Step 4 of kb_fill: one call of the served model per search. It sees the wanted fact and the passages of that
 # search (not the question, not the conversation), so a fill does not depend on the question it was made for.
 # The wording asks for the passage, not for a verdict: reading proposes, step 5 checks. (Asked as "does a
@@ -335,6 +377,8 @@ def system_prompt(condition: str, schema: list[str], inst=None) -> str:
     ]
     if CONDITIONS[condition]["hint"] and inst is not None:
         parts.append(hint_text(inst))
+    if CONDITIONS[condition].get("oracle_name") and inst is not None:
+        parts.append(oracle_name_text(inst))
     parts.append(FORMAT)
     return "\n\n".join(parts)
 

@@ -604,3 +604,62 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 
 설정: `VERIFY_BUDGET_MIN`, `OTHER_MODELS`, `EXTRA_MODELS`·`EXTRA_CONDS`(빈 값이면 `4`를 안 돌림), `MIN_HELDOUT`, `REPORT_ONLY=1`(보고서만 다시),
 `NO_SHOW=1`(대화 생략). CPU에서 흐름만 점검: `fill.sh`를 가짜 모델로 돌린 뒤 `MOCK_LLM=1 VERIFY_N=40 MIN_HELDOUT=5 bash scripts/verify4u.sh`.
+
+### 공개 방법과 비교, 4u의 상한 사다리, 설계 점검: `scripts/baselines.sh` (프롬프트 v5.12)
+
+공개된 방법 넷을 **그 방법의 원본 코드로**, 우리와 같은 문항·KB·말뭉치·검색기·모델에서 돌린다. 같은 문항에서 `4u`의 상한
+사다리(`4ug`·`4uv`·`4ugv`)를 돌리고, 설계 자체가 맞는지 보는 점검 셋을 같이 돌린다. `verify4u.sh`가 끝나 있어야 한다
+(모델마다 `runs/<모델>-w18/trainkb/heldout_verify.json`을 읽는다). 끝난 문항은 건너뛴다. **다른 Job과 동시에 돌리지 않는다.**
+
+- **원본 코드:** `scripts/baselines_fetch.sh`가 고정 커밋으로 `$WORK/baselines_src/`에 받는다. 저장소에는 넣지 않는다
+  (MIGRES·GoG·DoM은 라이선스가 없다). `kbgap/baselines/`의 어댑터가 바깥에서 연결만 한다: OpenAI 클라이언트를 우리 vLLM으로,
+  Freebase 함수를 train-only KB로(`kb_api.py`), 검색을 E5·wiki-18로. 무엇을 바꿨는지는 각 파일 맨 위에 적혀 있다.
+- **문항:** 모델마다 held-out 목록의 갈래별(NP·NA·NB·NN) 앞 `BL_N`(100)문항. 기록은 `runs/<모델>-w18/baselines/`
+  (우리 에피소드와 같은 형식이라 같은 채점기로 채점된다).
+- **방법:**
+
+| 기록 이름 | 방법 | 원본에서 바꾼 것 |
+|---|---|---|
+| `B:sr1ckpt` | Search-R1 공개 체크포인트(Qwen2.5-7B, RL, 기본 `SR1_CKPT`) | 없음(검색 서버만 우리 것, 같은 E5·wiki-18·top-3) |
+| `B:sr1` | Search-R1의 추론 루프와 프롬프트를 우리 모델로(학습 없음) | 모델만 |
+| `B:migres`, `B:migres+kb` | MIGRES 그대로 / KB의 2홉 사실을 처음 아는 정보로 준 것 | BM25 → E5(같은 wiki-18). T5-XXL 함의 필터는 14B급 모델에서만 켬(`MIGRES_NLI=auto`, 32B 옆에는 GPU에 안 들어감) |
+| `B:gog` | GoG(KG 탐색 + 모델 지식으로 트리플 생성) | Freebase → train-only KB. 텍스트 검색은 원래 없음(우리 조건 G와 같은 쪽) |
+| `B:dom` | DoM(KG 에이전트 + 위키 에이전트 + 판정, Hybrid) | Freebase → train-only KB, 실시간 위키 API → wiki-18 문서(E5로 찾고 같은 제목 문단을 이어 붙임) |
+
+- **상한 사다리(`4u`와 도구·규칙·예산이 같다):** `4ug` 빠진 사실의 이름을 알려 줌(두 번째 홉의 주어는 다리라서 "(X의 r1)"로만),
+  `4uv` 이름을 맞게 대면 정답 값을 넣어 줌(검색 없음), `4ugv` 둘 다. **관문(돌리기 전에 정함):** `4ug − 2r`(빈칸 갈래)이 +5pp가
+  안 되면 "이름 대기"를 고치는 방법은 만들 가치가 없다.
+- **설계 점검:** ① 환경: 공개 체크포인트를 FlashRAG 2Wiki dev 무작위 `SR1_REPRO_N`(1000)문항에 돌려 논문 EM(0.382)과 비교.
+  멀면 아래 숫자를 믿기 전에 검색기·프롬프트부터 본다. ② KB 연결: NP(빠진 것 없음)에서 KG 방법이 `2r`보다 20pp 넘게 낮으면
+  어댑터 문제로 본다(기록의 trace를 연다). ③ 선택 편향: 선택 필터를 하나도 안 거친 문항 `UNF_N`(50)개씩에서 `2r`·`4u`와 방법들을
+  다시 돌려, `방법 − 2r`이 선택 문항과 같은 방향인지 본다(`runs/<모델>-w18/trainkb_unfiltered`, `baselines_unfiltered`).
+- **순서:** 0 코드 받기·패키지·검색 서버·무필터 문항 → 1 체크포인트(점검 ①, 그다음 모든 모델의 문항) → 2 모델마다 서버 한 번
+  띄우고 상한 사다리 → `sr1` → `migres` → `gog` → `dom` → 점검 ③ (주 모델은 마지막, 그대로 채점기로 씀) → 3 의미 채점 → 4 보고서.
+- **GPU:** 32B 모델은 `gpu_memory_utilization` 0.90(재순위 모델 자리), 14B급은 0.62(MIGRES의 T5-XXL 자리). 첫 실행 때
+  T5-XXL(약 45GB), bge 모델들, 체크포인트(약 15GB), spaCy `en_core_web_lg`를 내려받는다. 볼륨 여유를 먼저 본다.
+- **시간 한도:** `BL_BUDGET_MIN`(600분). 570분이 지나면 새 단계를 시작하지 않고 채점과 보고서는 반드시 돈다. 남은 것은 같은
+  명령으로 이어 돌린다.
+
+**먼저 `DRY=1`로 한 번 돌린다**(갈래별 3문항, 체크포인트 재현 30문항, 1시간 안팎). 끝에 방법마다 대화 하나가 찍힌다. 각 방법이
+KB 사실을 실제로 보는지(GoG·DoM의 `records`/`kg_results`에 트리플이 있는지), 답을 뽑는지(`prediction`이 비지 않는지),
+실패(`failed`)가 없는지 확인한 뒤 본 실행을 돌린다. 본 실행 시간은 DRY 로그의 문항당 시간으로 어림한다.
+
+VESSL Job(설정은 앞과 같다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; DRY=1 bash scripts/baselines.sh'
+```
+
+본 실행은 마지막의 `DRY=1 `을 뺀다. 로그 끝의 `runs/baselines_summary.md`부터 읽는다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| Design check 1 | `PASS`면 우리 검색 환경이 Search-R1 논문의 환경을 재현한다. `CHECK`면 이 표 아래 숫자는 보류 |
+| 모델별 표 | 같은 문항에서 `2r`·`4p`·`4un`·`4u`·상한 사다리·방법들의 갈래별 점수. `not judged`가 0이 아니면 채점을 마저 한다 |
+| `method − 2r` | 각 방법이 지시문 조건 `2r`보다 나은지(KB 전체, 빈칸 갈래만). 구간이 0 위인 방법이 있으면 그것이 새 방법이 넘어야 할 상대다. `4u`는 앞 절에서 확인되지 않은 조건이라 참고 줄로만 본다 |
+| oracle ladder | 관문 통과 여부. `4u+gold values − 4u`가 크면 막힌 곳은 검색·읽기, `4u+gold names − 4u`가 크면 이름 대기 |
+| Design check 2 | `CHECK the KB adapter`가 뜬 방법은 trace부터 본다 |
+| Design check 3 | 선택 문항과 무필터 문항에서 `방법 − 2r`의 방향이 같으면 선택이 KB를 쓰는 조건 쪽으로 기울지 않았다는 뜻 |
+
+설정: `BL_N`, `BL_METHODS`(예: `"sr1 gog"`), `ORACLE_CONDS`(빈 값이면 안 돌림), `SR1_CKPT`, `SR1_REPRO_N`, `UNF_N`(0이면 점검 ③ 생략),
+`UNF_METHODS`, `MIGRES_NLI`(`auto`/`on`/`off`), `BL_BUDGET_MIN`, `OTHER_MODELS`, `REPORT_ONLY=1`(보고서만 다시), `SHOW=1`(대화 출력).

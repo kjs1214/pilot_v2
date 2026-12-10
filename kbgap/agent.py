@@ -16,7 +16,7 @@ from .errors import ContextOverflow
 from .kb import EmptyView, KnowledgeBase, fmt
 from .judge import entails, judge_messages, same_relation, supports
 from .prompts import (CONDITIONS, NOTES, PROMPT_VERSION, answer_prompt, augment_prompt, fill_messages,
-                      system_prompt, tools_for)
+                      missing_chain_facts, system_prompt, tools_for)
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
                    strip_paren)
@@ -363,6 +363,7 @@ class Episode:
         self.n_prefill = 0               # tool calls written into the transcript before the first turn
         # fill as a procedure (4, 4u: kb_fill; 4p: find). Every search made for a named fact is a tool call.
         self.verify = bool(c.get("verify", True))
+        self.oracle_value = bool(c.get("oracle_value"))   # 4uv, 4ugv: a fill named right gets the gold value
         self.fills: list[dict] = []      # one record per kb_fill / find call
         self.fill_state: dict = {}       # (subject, relation) -> searches used and passages retrieved so far
         self.n_fill_search = 0           # searches made by kb_fill / find
@@ -667,6 +668,10 @@ class Episode:
         rec, reply, s, r, st, queries = self._fill_start(args, "kb_fill")
         if reply is not None:
             return reply
+        if self.oracle_value:
+            given = self._oracle_value(s, r)
+            if given is not None:
+                return self._oracle_add(rec, s, r, *given)
         if st["tries"] >= len(queries):
             rec["result"] = "repeat"
             self.repeats += 1
@@ -732,6 +737,25 @@ class Episode:
             return f"Added: {fmt(triple)} (source P{pid})"                 # step 6
         rec["result"] = "not_found" if st["tries"] >= len(queries) else "budget"
         return f"Not found: the passages searched do not state {s} | {r} | ?."
+
+    def _oracle_value(self, s: str, r: str):
+        """4uv / 4ugv: (gold value, source passage) when (s, r) names a chain fact the agent's KB lacks."""
+        inst = self.inst
+        names = {1: (inst.t1[0], inst.title0), 2: (inst.t2[0], inst.title1)}
+        for h, (_s, rel, o) in missing_chain_facts(inst):
+            if name_match(self.kb, s, *names[h]) and relation_match(r, rel):
+                src = self.source if h == inst.fact_hop else self.aux_source
+                return o, (min(src) if src else None)
+        return None
+
+    def _oracle_add(self, rec: dict, s: str, r: str, value: str, pid):
+        """The fill as if search and reading had found the fact: no search, the gold value added."""
+        self.extra_calls = 0
+        triple = self.view.add(s, r, value)
+        self.writes.append(dict(subject=s, relation=r, object=value, passage_id=pid, accepted=True,
+                                via="oracle", message="ok"))
+        rec.update(result="added", object=value, passage_id=pid, oracle=True)
+        return f"Added: {fmt(triple)}" + (f" (source P{pid})" if pid is not None else "")
 
     def find(self, args: dict) -> str:
         """Condition 4p: the searches of kb_fill, one per call, the passages handed back as they are."""
