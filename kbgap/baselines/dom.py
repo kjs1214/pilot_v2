@@ -22,6 +22,7 @@ What the adapter changes, from the outside:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import sys
 import threading
@@ -222,10 +223,29 @@ def answer_one(mods, question: str, topic_id: str, topic_name: str):
                                         "final_answers")}
 
 
+_STR_TO_LIST = None
+
+
+def answer_list(text):
+    """DoM's final answer is the text inside its braces, "['A', 'B']"; read it as its evaluate.py does
+    (a bare answer is wrapped first, then str_to_list)."""
+    if text is None or not str(text).strip():
+        return []
+    s = str(text).strip()
+    if "[" not in s:
+        s = '["' + s + '"]'
+    return [x for x in _STR_TO_LIST(s) if x]
+
+
 def run(env, questions, rec, root: str, model: str, workers: int, deadline: float, retry_failed: bool = False):
+    global _STR_TO_LIST
+    spec = importlib.util.spec_from_file_location("dom_evaluate", os.path.join(root, "evaluate.py"))
+    ev = importlib.util.module_from_spec(spec)
     graph = KBGraph(env.kb)
     print(f"[dom] KB graph: {len(graph.names):,} entities with ids", flush=True)
     mods = setup(root, env, graph, os.path.join(os.path.dirname(rec.path), "dom.log"))
+    spec.loader.exec_module(ev)            # its evaluate.py: how it reads its own answers
+    _STR_TO_LIST = ev.str_to_list
 
     def one(inst, sel):
         t0 = time.time()
@@ -236,12 +256,12 @@ def run(env, questions, rec, root: str, model: str, workers: int, deadline: floa
                 res = answer_one(mods, inst.question, topic, inst.t1[0])
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {e}"
-        pred = res.get("final_answers")
-        if pred is not None:
-            pred = str(pred).strip().strip("{}").strip()
+        answers = answer_list(res.get("final_answers"))
+        pred = answers[0] if answers else None          # questions here have one answer: its first
         if pred is None and err is None:
             err = "dom: no final answer"
         trace = {k: common.short(v, 6000) for k, v in res.items()}
+        trace["answers"] = answers
         trace["topic"] = [topic, inst.t1[0], topic in graph.name_of]
         rec.write(inst, sel, pred, llm_patch.usage_of(inst.key), time.time() - t0, trace, error=err,
                   extra={"topic_in_kb": topic in graph.name_of, "n_steps": len(res.get("plan") or [])})

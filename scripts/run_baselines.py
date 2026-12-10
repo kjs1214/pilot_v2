@@ -4,7 +4,8 @@ python scripts/run_baselines.py --method gog --src-root $WORK/baselines_src \
     --data-dir data_wiki18_trainkb --ref-data-dir data_wiki18 --run-dir runs/qwen3-32b-w18 \
     --model Qwen/Qwen3-32B --no-thinking --n 100
 
-  --method   sr1 (Search-R1's loop and prompt, the served model), migres (B:migres and B:migres+kb), gog, dom,
+  --method   sr1 (Search-R1's loop and prompt, the served model), migres (B:migres and B:migres+kb; with
+             MIGRES_NLI=on, B:migres+nli and B:migres+kb+nli), gog, dom,
              sr1-repro (the released checkpoint on a FlashRAG 2Wiki dev sample: the environment check)
   questions  the first --n per category of the held-out list of every run in --question-runs (default: --run-dir),
              or of --questions-file (a selection-like file, e.g. the unfiltered sample)
@@ -111,8 +112,10 @@ def main():
         if a.method == "migres":
             from kbgap.baselines import migres
             conds = tuple(c.strip() for c in (a.conditions or "B:migres,B:migres+kb").split(",") if c.strip())
-            r1 = common.Recorder(out_dir, "migres", "B:migres", env, a.model)
-            r2 = common.Recorder(out_dir, "migres_kb", "B:migres+kb", env, a.model)
+            # with its entailment filter on (MIGRES_NLI), the records get their own names: B:migres+nli, ...
+            suf = "+nli" if migres.nli_wanted(a.model) else ""
+            r1 = common.Recorder(out_dir, "migres" + suf.replace("+", "_"), "B:migres" + suf, env, a.model)
+            r2 = common.Recorder(out_dir, "migres_kb" + suf.replace("+", "_"), "B:migres+kb" + suf, env, a.model)
             migres.run(env, questions, r1, r2, root, a.model, a.workers, a.chunk, a.deadline, a.retry_failed, conds)
         elif a.method == "gog":
             from kbgap.baselines import gog

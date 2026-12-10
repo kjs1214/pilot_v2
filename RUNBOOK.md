@@ -622,7 +622,8 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 |---|---|---|
 | `B:sr1ckpt` | Search-R1 공개 체크포인트(Qwen2.5-7B, RL, 기본 `SR1_CKPT`) | 없음(검색 서버만 우리 것, 같은 E5·wiki-18·top-3) |
 | `B:sr1` | Search-R1의 추론 루프와 프롬프트를 우리 모델로(학습 없음) | 모델만 |
-| `B:migres`, `B:migres+kb` | MIGRES 그대로 / KB의 2홉 사실을 처음 아는 정보로 준 것 | BM25 → E5(같은 wiki-18). T5-XXL 함의 필터는 14B급 모델에서만 켬(`MIGRES_NLI=auto`, 32B 옆에는 GPU에 안 들어감) |
+| `B:migres`, `B:migres+kb` | MIGRES 그대로 / KB의 2홉 사실을 처음 아는 정보로 준 것 | BM25 → E5(같은 wiki-18). T5-XXL 함의 필터는 모든 모델에서 끔(32B 옆에는 GPU에 안 들어가서, 네 모델을 같은 설정으로. `MIGRES_NLI=auto`면 14B급에서만 켬) |
+| `B:migres+nli` | MIGRES, T5-XXL 함의 필터 켬 | 14B급 모델에서만(필터가 GPU에 들어가는 곳). `B:migres`와의 차이가 필터를 뺀 값이다(`MIGRES_NLI_14B=0`이면 안 돌림, T5-XXL 45GB를 받음) |
 | `B:gog` | GoG(KG 탐색 + 모델 지식으로 트리플 생성) | Freebase → train-only KB. 텍스트 검색은 원래 없음(우리 조건 G와 같은 쪽) |
 | `B:dom` | DoM(KG 에이전트 + 위키 에이전트 + 판정, Hybrid) | Freebase → train-only KB, 실시간 위키 API → wiki-18 문서(E5로 찾고 같은 제목 문단을 이어 붙임) |
 
@@ -635,8 +636,8 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
   다시 돌려, `방법 − 2r`이 선택 문항과 같은 방향인지 본다(`runs/<모델>-w18/trainkb_unfiltered`, `baselines_unfiltered`).
 - **순서:** 0 코드 받기·패키지·검색 서버·무필터 문항 → 1 체크포인트(점검 ①, 그다음 모든 모델의 문항) → 2 모델마다 서버 한 번
   띄우고 상한 사다리 → `sr1` → `migres` → `gog` → `dom` → 점검 ③ (주 모델은 마지막, 그대로 채점기로 씀) → 3 의미 채점 → 4 보고서.
-- **GPU:** 32B 모델은 `gpu_memory_utilization` 0.90(재순위 모델 자리), 14B급은 0.62(MIGRES의 T5-XXL 자리). 첫 실행 때
-  T5-XXL(약 45GB), bge 모델들, 체크포인트(약 15GB), spaCy `en_core_web_lg`를 내려받는다. 볼륨 여유를 먼저 본다.
+- **GPU:** 32B 모델은 `gpu_memory_utilization` 0.90(재순위 모델 자리), 14B급은 0.62. 첫 실행 때 bge 모델들, 체크포인트
+  (약 30GB), spaCy `en_core_web_lg`를 내려받는다(`MIGRES_NLI=auto`나 `on`이면 T5-XXL 45GB도). 볼륨 여유를 먼저 본다.
 - **시간 한도:** `BL_BUDGET_MIN`(600분). 570분이 지나면 새 단계를 시작하지 않고 채점과 보고서는 반드시 돈다. 남은 것은 같은
   명령으로 이어 돌린다.
 
@@ -662,4 +663,4 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | Design check 3 | 선택 문항과 무필터 문항에서 `방법 − 2r`의 방향이 같으면 선택이 KB를 쓰는 조건 쪽으로 기울지 않았다는 뜻 |
 
 설정: `BL_N`, `BL_METHODS`(예: `"sr1 gog"`), `ORACLE_CONDS`(빈 값이면 안 돌림), `SR1_CKPT`, `SR1_REPRO_N`, `UNF_N`(0이면 점검 ③ 생략),
-`UNF_METHODS`, `MIGRES_NLI`(`auto`/`on`/`off`), `BL_BUDGET_MIN`, `OTHER_MODELS`, `REPORT_ONLY=1`(보고서만 다시), `SHOW=1`(대화 출력).
+`UNF_METHODS`(기본 `sr1 gog dom`: MIGRES는 비싸서 점검 ③에서 뺌), `MIGRES_NLI`(기본 `off`, `auto`/`on`), `BL_BUDGET_MIN`, `OTHER_MODELS`, `REPORT_ONLY=1`(보고서만 다시), `SHOW=1`(대화 출력).

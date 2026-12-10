@@ -16,7 +16,9 @@
 #   2  per model (the main model last, so that it stays up as the judge), one server start:
 #        a  oracle ladder of 4u: 4ug, 4uv, 4ugv (kbgap/prompts.py)
 #        b  B:sr1        Search-R1's loop and prompt with this model
-#        c  B:migres, B:migres+kb   (MIGRES_NLI=auto: its T5-XXL filter on for 14B-class models only)
+#        c  B:migres, B:migres+kb   (its T5-XXL entailment filter off for every model: MIGRES_NLI=off, see migres.py)
+#           B:migres+nli              14B-class models only (MIGRES_NLI_14B=1): plain MIGRES again with the filter on,
+#                                     where it fits next to the model - what leaving it out changes
 #        d  B:gog
 #        e  B:dom
 #        f  design check 3 (UNF_N > 0): UNF_N unfiltered questions per category (none of the selection's filters),
@@ -29,7 +31,8 @@
 #   so the judge and the report always run. What was not started is run by the same command later.
 #   DRY=1: three questions per category and method, every stage, no time limit worth mentioning (~1 h): run it
 #   first and read the conversations it prints before spending the full budget.
-#   REPORT_ONLY=1 prints the report again.
+#   REPORT_ONLY=1 prints the report again. SKIP_CKPT=1 leaves out stage 1 (e.g. to rerun one method:
+#   SKIP_CKPT=1 ORACLE_CONDS= BL_METHODS=migres UNF_METHODS=migres bash scripts/baselines.sh).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source scripts/env.sh
@@ -51,7 +54,7 @@ ORACLE_CONDS=${ORACLE_CONDS-4ug,4uv,4ugv}
 SR1_CKPT=${SR1_CKPT:-PeterJinGo/SearchR1-nq_hotpotqa_train-qwen2.5-7b-em-ppo-v0.2}
 SR1_REPRO_N=${SR1_REPRO_N:-1000}
 UNF_N=${UNF_N:-50}
-UNF_METHODS=${UNF_METHODS-"sr1 migres gog dom"}
+UNF_METHODS=${UNF_METHODS-"sr1 gog dom"}
 UNF_SEED=${UNF_SEED:-7}
 BL_WORKERS=${BL_WORKERS:-32}
 BL_BUDGET_MIN=${BL_BUDGET_MIN:-600}
@@ -59,7 +62,7 @@ BL_RESERVE_MIN=${BL_RESERVE_MIN:-30}
 VERIFY_N=${VERIFY_N:-300}
 HELD=heldout_verify.json
 export TOPK=${RQ_TOPK:-3} FREE_WRITES=1 JUDGE_CANDIDATES=${RQ_JUDGE_CANDIDATES:-6}
-export MIGRES_NLI=${MIGRES_NLI:-auto}
+export MIGRES_NLI=${MIGRES_NLI:-off}
 if [ -n "${DRY:-}" ]; then
   BL_N=3; SR1_REPRO_N=${SR1_REPRO_N_DRY:-30}; UNF_N=$(( UNF_N > 0 ? 2 : 0 )); BL_BUDGET_MIN=${BL_BUDGET_MIN_DRY:-240}
   echo "[baselines] DRY=1: $BL_N questions per category, $SR1_REPRO_N reproduction questions"
@@ -74,17 +77,18 @@ conds_all () { echo "NP:$1;NA:$1;NB:$1;NN:$1"; }
 think=(); if [ "${NO_THINKING:-1}" = "1" ]; then think=(--no-thinking); fi
 
 deps () {   # packages the methods import, installed without moving what vLLM depends on
-  if "$PY" -c "import spacy, loguru, rank_bm25, dotenv, omegaconf, nltk, tiktoken, httpx, pandas, accelerate" 2>/dev/null; then
+  # MIGRES imports scikit-learn and scipy at the top of its pipeline (vLLM's environment has neither for sure)
+  if "$PY" -c "import spacy, loguru, rank_bm25, dotenv, omegaconf, nltk, tiktoken, httpx, pandas, accelerate, sklearn, scipy" 2>/dev/null; then
     echo "[deps] present"
   else
     local cons="$LOG_DIR/baselines_constraints.txt"
     "$PY" -m pip freeze 2>/dev/null | grep -iE "^(numpy|torch|transformers|tokenizers|pydantic|pydantic-core|openai|huggingface-hub|vllm|safetensors)==" > "$cons" || true
     echo "[deps] installing the methods' packages (pinned: $(tr '\n' ' ' < "$cons"))"
     if command -v uv >/dev/null 2>&1; then
-      uv pip install --python "$PY" -c "$cons" spacy loguru rank_bm25 python-dotenv omegaconf nltk tiktoken httpx pandas accelerate \
-        || "$PY" -m pip install -q -c "$cons" spacy loguru rank_bm25 python-dotenv omegaconf nltk tiktoken httpx pandas accelerate || return 1
+      uv pip install --python "$PY" -c "$cons" spacy loguru rank_bm25 python-dotenv omegaconf nltk tiktoken httpx pandas accelerate scikit-learn scipy \
+        || "$PY" -m pip install -q -c "$cons" spacy loguru rank_bm25 python-dotenv omegaconf nltk tiktoken httpx pandas accelerate scikit-learn scipy || return 1
     else
-      "$PY" -m pip install -q -c "$cons" spacy loguru rank_bm25 python-dotenv omegaconf nltk tiktoken httpx pandas accelerate || return 1
+      "$PY" -m pip install -q -c "$cons" spacy loguru rank_bm25 python-dotenv omegaconf nltk tiktoken httpx pandas accelerate scikit-learn scipy || return 1
     fi
   fi
   "$PY" -c "import spacy; spacy.load('en_core_web_lg')" 2>/dev/null || "$PY" -m spacy download en_core_web_lg || return 1
@@ -137,6 +141,16 @@ method_run () {   # model method [extra args...]
   return "${PIPESTATUS[0]}"
 }
 
+is_small () { case "$1" in *32B*|*32b*) return 1;; *) return 0;; esac; }
+
+migres_nli_run () {   # model: plain MIGRES with its T5-XXL filter on (fits next to a 14B-class model at 0.62)
+  local keep=$MIGRES_NLI rc
+  export MIGRES_NLI=on
+  method_run "$1" migres --conditions B:migres; rc=$?
+  export MIGRES_NLI=$keep
+  return $rc
+}
+
 unfiltered_run () {   # model: design check 3
   local m=$1 t
   t=$(tag_of "$m")
@@ -171,7 +185,7 @@ if [ -z "${REPORT_ONLY:-}" ]; then
   fi
 
   # 1  the released checkpoint: environment check, then our questions
-  if [ -n "$SR1_CKPT" ] && [ "$(left_min)" -gt 20 ]; then
+  if [ -z "${SKIP_CKPT:-}" ] && [ -n "$SR1_CKPT" ] && [ "$(left_min)" -gt 20 ]; then
     # the checkpoint is stored in float32; Search-R1's own rollouts ran it in bfloat16
     VLLM_ARGS_KEEP=${VLLM_ARGS:-}; export VLLM_ARGS="${VLLM_ARGS:-} --dtype bfloat16"
     ckpt_up=0; serve "$SR1_CKPT" && ckpt_up=1
@@ -211,6 +225,10 @@ if [ -z "${REPORT_ONLY:-}" ]; then
     for meth in $BL_METHODS; do
       if [ "$(left_min)" -lt 10 ]; then RESULTS+=("SKIPPED $t: $meth (time budget used up)"); continue; fi
       stage "2 $t: $meth" method_run "$m" "$meth"
+      if [ "$meth" = migres ] && [ "${MIGRES_NLI_14B:-1}" = 1 ] && [ "$MIGRES_NLI" != on ] && is_small "$m" \
+         && [ "$(left_min)" -ge 10 ]; then
+        stage "2 $t: migres with its entailment filter (B:migres+nli)" migres_nli_run "$m"
+      fi
     done
     if [ "$UNF_N" -gt 0 ] && [ "$(left_min)" -ge 15 ]; then stage "2f $t: design check 3 (unfiltered)" unfiltered_run "$m"; fi
     [ "$m" != "$MAIN_MODEL" ] && stop_llm

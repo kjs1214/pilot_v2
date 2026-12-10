@@ -11,8 +11,9 @@ What the adapter changes, from the outside:
   * model       its OpenAI client goes to our server (llm_patch). MIGRES passes no temperature, so the
                 OpenAI default applies (llm_patch).
   * NLI filter  --entail_judge loads T5-XXL (11B, 23 GB in bf16). It fits next to a 14B model on one A100,
-                not next to a 32B one: MIGRES_NLI=auto (default) turns it on for the 14B-class models only,
-                and every record says whether it was on.
+                not next to a 32B one, so it is off for every model (MIGRES_NLI=off, the default): one setting
+                across the four models. MIGRES_NLI=auto turns it on for the 14B-class models only, =on always;
+                every record says whether it was on.
   * batches     MIGRES runs a whole dataset as one batch and writes nothing before the end. Here it runs
                 chunks of questions (its own batching inside a chunk), so an interrupted job loses one chunk.
   * deepspeed   imported and never used: stubbed.
@@ -105,7 +106,7 @@ def kb_lines(env, inst, cap: int = 80) -> list[str]:
 
 
 def nli_wanted(model: str) -> bool:
-    mode = os.environ.get("MIGRES_NLI", "auto").lower()
+    mode = os.environ.get("MIGRES_NLI", "off").lower()
     if mode in ("on", "1", "true", "yes"):
         return True
     if mode in ("off", "0", "false", "no"):
@@ -148,7 +149,7 @@ def run(env, questions, rec_plain, rec_kb, root: str, model: str, workers: int, 
     margs = mod.args
     print(f"[migres] settings: top_k {margs.top_k}, max_iter {margs.max_iter}, candidates {margs.num_bm25}, "
           f"gpt_knowledge {margs.gpt_knowledge}, entail_judge {margs.entail_judge} (MIGRES_NLI="
-          f"{os.environ.get('MIGRES_NLI', 'auto')})", flush=True)
+          f"{os.environ.get('MIGRES_NLI', 'off')})", flush=True)
 
     # one reranker for the whole run (RetGBatched builds one per batch)
     rr = mod.Reranker(margs)

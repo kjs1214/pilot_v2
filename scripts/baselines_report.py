@@ -28,11 +28,12 @@ W_ALL = {"NP": 26.3, "NA": 16.1, "NB": 27.5, "NN": 30.0}
 W_GAP = {"NA": 16.1, "NB": 27.5, "NN": 30.0}
 OURS = ("2r", "4p", "4un", "4u")
 ORACLE = ("4ug", "4uv", "4ugv")
-METHODS = ("B:sr1", "B:sr1ckpt", "B:migres", "B:migres+kb", "B:gog", "B:dom")
+METHODS = ("B:sr1", "B:sr1ckpt", "B:migres", "B:migres+nli", "B:migres+kb", "B:gog", "B:dom")
 NAMES = {"2r": "2r (search + go back to the KB)", "4p": "4p (named search, passages)", "4un": "4un (fill, no KB-only rule)",
          "4u": "4u (fill procedure, not confirmed)", "4ug": "4u + gold names", "4uv": "4u + gold values", "4ugv": "4u + both",
          "B:sr1": "Search-R1 loop, this model", "B:sr1ckpt": "Search-R1 checkpoint (7B, RL)",
-         "B:migres": "MIGRES", "B:migres+kb": "MIGRES + KB facts", "B:gog": "GoG", "B:dom": "DoM (hybrid)"}
+         "B:migres": "MIGRES (entailment filter off)", "B:migres+nli": "MIGRES with its entailment filter (14B only)",
+         "B:migres+kb": "MIGRES + KB facts", "B:gog": "GoG", "B:dom": "DoM (hybrid)"}
 KG_METHODS = ("B:migres+kb", "B:gog", "B:dom")
 PAPER_EM = {"PeterJinGo/SearchR1-nq_hotpotqa_train-qwen2.5-7b-em-ppo-v0.2": 0.382,
             "PeterJinGo/SearchR1-nq_hotpotqa_train-qwen2.5-7b-it-em-ppo-v0.2": 0.414,
@@ -227,6 +228,15 @@ def main():
         L += [f"## {tag}", ""]
         model_table(tag, recs, keys, OURS + ORACLE + METHODS, L)
         L.append("")
+        nli = paired(recs, keys, "B:migres+nli", "B:migres", W_ALL)
+        if nli:
+            L += [f"MIGRES's entailment filter, on − off (whole KB, same questions): {fmt_diff(nli)}. "
+                  "Small: leaving it out for the 32B models costs little. Large: read the 32B MIGRES rows with that in mind.", ""]
+        gog = [recs[(k, "B:gog")] for k in keys if (k, "B:gog") in recs]
+        if gog:
+            nk = sum(bool(r.get("no_kg_answer")) for r in gog)
+            L += [f"GoG answered from the question alone (its own fallback, no KG) on {nk} of {len(gog)} questions; "
+                  "its KG steps failed to parse or ran out.", ""]
         # paired differences against 2r (positive: the method does better than 2r)
         L += ["Paired differences, pp (95% CI): method − 2r on the whole KB and on the gaps, and method − 4u.", "",
               "| method | method − 2r | method − 2r, gaps only | method − 4u |", "|---|---|---|---|"]

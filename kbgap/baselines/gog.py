@@ -196,7 +196,10 @@ def run(env, questions, rec, root: str, model: str, workers: int, deadline: floa
         trace = {"predictions": pred_list, "records": common.short(records, 12000), "llm_output": llm_out,
                  "topic": [topic, inst.t1[0], topic in graph.name_of]}
         rec.write(inst, sel, pred, llm_patch.usage_of(inst.key), time.time() - t0, trace, error=err,
-                  extra={"topic_in_kb": topic in graph.name_of, "n_steps": len(records or [])})
+                  extra={"topic_in_kb": topic in graph.name_of, "n_steps": len(records or []),
+                         # its fallback: the answer from the question alone (after a step failed to parse, or the
+                         # expansions ran out), not from the KG
+                         "no_kg_answer": bool(llm_out)})
 
     todo = rec.todo(questions, retry_failed)
     print(f"[gog] {len(todo)} questions to run ({len(rec.done)} done)", flush=True)
