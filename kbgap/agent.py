@@ -365,6 +365,9 @@ class Episode:
         self.verify = bool(c.get("verify", True))
         self.oracle_value = bool(c.get("oracle_value"))   # 4uv, 4ugv: a fill named right gets the gold value
         self.fills: list[dict] = []      # one record per kb_fill / find call
+        self.bindings: dict = {}         # 5s, 5sn: variable of kb_chain -> value bound from the KB or a passage
+        self.chain_log: list[dict] = []  # 5s, 5sn: one record per slot that kb_chain resolved or refused
+        self.grounded_seen: list[str] = []   # 5s, 5sn: kb_lookup results for entities of the question / bound values
         self.fill_state: dict = {}       # (subject, relation) -> searches used and passages retrieved so far
         self.n_fill_search = 0           # searches made by kb_fill / find
         self.n_fill_llm = 0              # model calls of step 4 (reading the passages of one search)
@@ -396,7 +399,12 @@ class Episode:
     # -- tools
     def run_tool(self, name: str, args: dict) -> str:
         if name == "kb_lookup" and "kb_lookup" in self.tools:
-            return self.view.lookup(first_arg(args, "entity", "name", "subject", "_"))
+            ent = first_arg(args, "entity", "name", "subject", "_")
+            out = self.view.lookup(ent)
+            if "kb_chain" in self.tools and (self._named_in_question(ent) or self._plain(ent) in
+                                             {self._plain(v) for v in self.bindings.values()}):
+                self.grounded_seen.append(out)    # names in it may start a slot (not those of a guessed entity)
+            return out
         if name == "note_add" and "note_add" in self.tools:
             return self.note_add(args)
         if name == "note_view" and "note_view" in self.tools:
@@ -429,6 +437,8 @@ class Episode:
             return self.kb_add(args)
         if name == "kb_fill" and "kb_fill" in self.tools:
             return self.kb_fill(args)
+        if name == "kb_chain" and "kb_chain" in self.tools:
+            return self.kb_chain(args)
         if name == "find" and "find" in self.tools:
             return self.find(args)
         return f'Error: tool "{name}" is not available.'
@@ -738,6 +748,106 @@ class Episode:
         rec["result"] = "not_found" if st["tries"] >= len(queries) else "budget"
         return f"Not found: the passages searched do not state {s} | {r} | ?."
 
+    # -- 5s, 5sn: the question as a chain of KB slots with variables (DESIGN 13.11)
+    @staticmethod
+    def _plain(x) -> str:
+        """Lower case, no parentheses, letters and digits only: for "is this name in the question"."""
+        x = re.sub(r"\(.*?\)", " ", str(x or "")).lower()
+        return " ".join(re.sub(r"[^0-9a-z\u00c0-\uffff]+", " ", x).split())
+
+    def _named_in_question(self, name: str) -> bool:
+        """The subject a chain starts from: written as in the question, or a KB name of it that is."""
+        q = f" {self._plain(self.inst.question)} "
+        names = [name] + list(self.kb.resolve(name) or [])
+        return any(self._plain(n) and f" {self._plain(n)} " in q for n in names)
+
+    @staticmethod
+    def _slots(args) -> list | None:
+        """[(subject, relation, variable)] from {"slots": [[s, r, ?v], ...]} (or dicts with those keys)."""
+        raw = args.get("slots") if isinstance(args, dict) else args
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                try:
+                    raw = ast.literal_eval(raw)
+                except (ValueError, SyntaxError):
+                    return None
+        if not isinstance(raw, (list, tuple)) or not raw:
+            return None
+        out = []
+        for x in raw:
+            if isinstance(x, dict):
+                x = (x.get("subject"), x.get("relation"), x.get("object") or x.get("variable"))
+            if not isinstance(x, (list, tuple)) or len(x) != 3 or not all(isinstance(v, str) and v.strip() for v in x):
+                return None
+            out.append(tuple(v.strip() for v in x))
+        return out
+
+    def kb_chain(self, args: dict) -> str:
+        """Resolve the slots in order. A subject is a variable bound before (in this call or an earlier one), a
+        value bound before, an entity named in the question, or a name in the KB entry of one of those (kb_lookup);
+        anything else is refused, which is the point: a guessed entity cannot stand where the missing value goes
+        (looking the guess up first does not make it count). Each slot goes through kb_fill (KB first, then
+        the passages), so its searches count as tool calls exactly as in 4un; the variable is bound to the value
+        kb_fill read. Slots after an unbound variable that need it are not run."""
+        slots = self._slots(args)
+        if not slots:
+            return ('Error: kb_chain takes {"slots": [["<entity in the question>", "<relation>", "?a"], '
+                    '["?a", "<relation>", "?b"]]}: each slot a subject, a relation and a variable.')
+        budget0 = self.budget_left            # tool calls still free after this one
+        used = 0                              # searches the slots made (the call itself pays for the first)
+        lines = []
+        bound_values = {self._plain(v) for v in self.bindings.values()}
+        seen = f" {self._plain(' '.join(self.grounded_seen))} "
+        for i, (subj, rel, var) in enumerate(slots, start=1):
+            log = dict(slot=i, subject=subj, relation=rel, variable=var, value=None, status=None)
+            self.chain_log.append(log)
+            if not var.startswith("?"):
+                log["status"] = "refused_object"
+                lines.append(f"Slot {i} refused: the third element must be a variable like ?a, not a value.")
+                break
+            if subj.startswith("?"):
+                if subj not in self.bindings:
+                    log["status"] = "unbound_subject"
+                    lines.append(f"Slot {i} not run: {subj} is not bound.")
+                    break
+                name = self.bindings[subj]
+            elif (self._plain(subj) in bound_values or self._named_in_question(subj)
+                  or (self._plain(subj) and f" {self._plain(subj)} " in seen)):
+                name = subj
+            else:
+                log["status"] = "refused_subject"
+                lines.append(f'Slot {i} refused: "{subj}" is not named in the question, not a bound value and not in '
+                             "the KB entries of the question's entities. Start from an entity in the question and use "
+                             "a variable for every other entity.")
+                break
+            log["subject_name"] = name
+            if used >= 1 + max(budget0, 0):
+                log["status"] = "budget"
+                lines.append(f"Slot {i} not run: the tool budget is used up.")
+                break
+            self.budget_left = budget0 - used
+            self.extra_calls = 0
+            reply = self.kb_fill({"subject": name, "relation": rel})
+            rec = self.fills[-1]
+            rec["via_chain"] = True
+            used += len(rec.get("tries") or [])
+            if rec.get("result") in ("added", "exists") and rec.get("object"):
+                value = rec["object"]
+                self.bindings[var] = value
+                bound_values.add(self._plain(value))
+                log.update(value=value, status=rec["result"])
+                src = "from the KB" if rec["result"] == "exists" else f"added from P{rec.get('passage_id')}"
+                lines.append(f"{var} = {value}   ({name} | {rec.get('relation') or rel} | {value}, {src})")
+            else:
+                log["status"] = rec.get("result") or "not_found"
+                lines.append(f"{var}: not found ({name} | {rel} | ?). " + reply.split("\n")[0])
+                break
+        self.budget_left = budget0 - used
+        self.extra_calls = max(used - 1, 0)
+        return "\n".join(lines)
+
     def _oracle_value(self, s: str, r: str):
         """4uv / 4ugv: (gold value, source passage) when (s, r) names a chain fact the agent's KB lacks."""
         inst = self.inst
@@ -863,7 +973,7 @@ class Episode:
         guesses from the question and are superseded by later ones."""
         c = CONDITIONS[self.cond]
         trigger = ("kb_add" if c["add"] == "generated"
-                   else {"kb": "kb_fill", "passages": "find"}.get(c.get("fill"), "search"))
+                   else {"kb": "kb_fill", "passages": "find", "chain": "kb_chain"}.get(c.get("fill"), "search"))
         last = None
         for stmts, tool in gap_events:
             if stmts:
@@ -916,7 +1026,8 @@ class Episode:
         store = {
             "kb_mode": self.kb_mode,
             "store": ("notes" if "note_add" in self.tools
-                      else "kb" if any(t.startswith("kb_add") or t == "kb_fill" for t in self.tools) else "none"),
+                      else "kb" if any(t.startswith("kb_add") or t in ("kb_fill", "kb_chain") for t in self.tools)
+                      else "none"),
             "wrote_hop1": wrote(*chain[0]), "wrote_hop2": wrote(*chain[1]),
             "noted_bridge": noted(d), "noted_answer": noted(y),
             "notes": self.notes, "n_notes_accepted": sum(n["accepted"] for n in self.notes),
@@ -948,6 +1059,7 @@ class Episode:
             "saw_source": self.saw_source,
             "n_turns": self.n_turns or None, "fills": self.fills, "fill_searches": self.n_fill_search,
             "fill_llm_calls": self.n_fill_llm, "fill_passages": self.n_fill_passages,
+            "chain": self.chain_log, "bindings": self.bindings,
             "chars_in": self.chars_in or None,
             "messages": messages,
         }

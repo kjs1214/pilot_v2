@@ -605,7 +605,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 설정: `VERIFY_BUDGET_MIN`, `OTHER_MODELS`, `EXTRA_MODELS`·`EXTRA_CONDS`(빈 값이면 `4`를 안 돌림), `MIN_HELDOUT`, `REPORT_ONLY=1`(보고서만 다시),
 `NO_SHOW=1`(대화 생략). CPU에서 흐름만 점검: `fill.sh`를 가짜 모델로 돌린 뒤 `MOCK_LLM=1 VERIFY_N=40 MIN_HELDOUT=5 bash scripts/verify4u.sh`.
 
-### 공개 방법과 비교, 4u의 상한 사다리, 설계 점검: `scripts/baselines.sh` (프롬프트 v5.13)
+### 공개 방법과 비교, 4u의 상한 사다리, 설계 점검: `scripts/baselines.sh` (프롬프트 v5.14)
 
 공개된 방법 넷을 **그 방법의 원본 코드로**, 우리와 같은 문항·KB·말뭉치·검색기·모델에서 돌린다. 같은 문항에서 `4u`의 상한
 사다리(`4ug`·`4uv`·`4ugv`)를 돌리고, 설계 자체가 맞는지 보는 점검 셋을 같이 돌린다. `verify4u.sh`가 끝나 있어야 한다
@@ -662,6 +662,14 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 ```
 
 남은 방법은 나중에 `SKIP_CKPT=1 bash scripts/baselines.sh` 하나로 돈다(끝난 것은 건너뛴다).
+
+방법 `5s`·`5sn`(질문을 변수가 든 KB 칸의 사슬로, DESIGN 13.11)을 선택 문항과 무필터 문항에 돌릴 때(공개 방법은 안 돌림). 무필터는 갈래당 150(`UNF_N=150`, 같은 seed의 앞 50 포함)으로 늘려 `2r`·`4un`·`4ung`도 같이 돌린다. 50이면 네 모델 평균 차이의 구간이 ±6%p쯤이라 판정의 +3.0을 가리지 못해서, 결과를 보기 전에 늘렸다. `4u`와 오라클 사다리는 앞 50에만 있고, 보고서는 두 조건이 다 있는 문항끼리만 견준다. 6~8시간:
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; SKIP_CKPT=1 BL_METHODS= UNF_METHODS= ORACLE_CONDS=5s,5sn UNF_CONDS=2r,4un,4ung UNF_N=150 bash scripts/baselines.sh'
+```
+
+보고서의 "The method" 절 마지막 줄이 13.11의 판정이다. 어디서 깨지는지는 `funnel.py --conds 4un,5s,5sn`.
 
 본 실행은 마지막의 `DRY=1 `을 뺀다. 로그 끝의 `runs/baselines_summary.md`부터 읽는다.
 

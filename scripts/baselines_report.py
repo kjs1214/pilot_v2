@@ -28,10 +28,13 @@ W_ALL = {"NP": 26.3, "NA": 16.1, "NB": 27.5, "NN": 30.0}
 W_GAP = {"NA": 16.1, "NB": 27.5, "NN": 30.0}
 OURS = ("2r", "4p", "4un", "4u")
 ORACLE = ("4ug", "4uv", "4ugv")
+NEW = ("5s", "5sn")     # the method: the question as a chain of KB slots with variables (DESIGN 13.11)
 METHODS = ("B:sr1", "B:sr1ckpt", "B:migres", "B:migres+nli", "B:migres+kb", "B:gog", "B:dom")
 NAMES = {"2r": "2r (search + go back to the KB)", "4p": "4p (named search, passages)", "4un": "4un (fill, no KB-only rule)",
          "4u": "4u (fill procedure, not confirmed)", "4ug": "4u + gold names", "4uv": "4u + gold values", "4ugv": "4u + both",
          "4ung": "4un + gold names (unfiltered only)",
+         "5s": "5s (slot chain with variables; may guess if a slot stays unbound)",
+         "5sn": "5sn (slot chain with variables; unknown if a slot stays unbound)",
          "B:sr1": "Search-R1 loop, this model", "B:sr1ckpt": "Search-R1 checkpoint (7B, RL)",
          "B:migres": "MIGRES (entailment filter off)", "B:migres+nli": "MIGRES with its entailment filter (14B only)",
          "B:migres+kb": "MIGRES + KB facts", "B:gog": "GoG", "B:dom": "DoM (hybrid)"}
@@ -255,6 +258,48 @@ def unfiltered_means(upool, n_models, passed, measured, gate):
     return L
 
 
+def method_section(upool, spool, n_models):
+    """DESIGN 13.11 (fixed before the run of 5s / 5sn): the slot chain against 2r and 4un."""
+    def rows_with(pool, a, b):
+        return [(r, k) for _, r, k in pool if any((kk, a) in r and (kk, b) in r for kk in k)]
+
+    if not any(any(c in {cc for (_, cc) in r} for c in NEW) for _, r, _ in upool + spool):
+        return []
+    L = ["", "## The method: the question as a chain of KB slots with variables (DESIGN 13.11)", "",
+         "Unfiltered questions, means over the models (the same questions for every model; the intervals resample "
+         "them jointly):", "", "| quantity | categories | mean, pp (95% CI) | models |", "|---|---|---|---|"]
+    out = {}
+    for key, label, a, b, w, cats in (
+            ("gap", "5s − 2r", "5s", "2r", W_GAP, "gaps"),
+            ("all", "5s − 2r", "5s", "2r", W_ALL, "whole KB"),
+            ("base", "5s − 4un (what the chain adds to its base)", "5s", "4un", W_GAP, "gaps"),
+            ("left", "4ung − 5s (naming ceiling still left)", "4ung", "5s", W_GAP, "gaps"),
+            ("ngap", "5sn − 2r", "5sn", "2r", W_GAP, "gaps"),
+            ("nall", "5sn − 2r", "5sn", "2r", W_ALL, "whole KB"),
+            ("out", "5s − 5sn (the way out: a guess when a slot stays unbound)", "5s", "5sn", W_ALL, "whole KB")):
+        rows = rows_with(upool, a, b)
+        p = pooled(rows, a, b, w) if rows else None
+        out[key] = (p, len(rows))
+        L.append(f"| {label} | {cats} | {fmt_diff(p)} | {len(rows)} |")
+    L += ["", "Held-out (selected) questions, per model:", "",
+          "| model | 5s − 2r, gaps | 5s − 2r, whole KB | 5sn − 2r, gaps | 5s − 4un, gaps |", "|---|---|---|---|---|"]
+    for tag, recs, keys in spool:
+        cells = [paired(recs, keys, "5s", "2r", W_GAP), paired(recs, keys, "5s", "2r", W_ALL),
+                 paired(recs, keys, "5sn", "2r", W_GAP), paired(recs, keys, "5s", "4un", W_GAP)]
+        if any(cells):
+            L.append(f"| {tag} | " + " | ".join(fmt_diff(c) for c in cells) + " |")
+    (g, ng), (w, nw) = out["gap"], out["all"]
+    L += ["", "DESIGN 13.11: the method works if, on the unfiltered questions and over all models, 5s − 2r on the gaps "
+              "is at least +3.0 pp with its interval above 0, and 5s − 2r on the whole KB is not below 0."]
+    if g is None or w is None or ng < n_models or nw < n_models:
+        L.append(f"Not decided yet: {min(ng, nw)} of {n_models} models have 5s and 2r on the unfiltered questions.")
+    else:
+        ok = g[0] >= 3.0 and g[1] > 0 and w[0] >= 0
+        L.append(f"Gaps {g[0]:+.1f} [{g[1]:+.1f}, {g[2]:+.1f}], whole KB {w[0]:+.1f}: "
+                 + ("the method works (13.11)." if ok else "not shown (13.11): read the funnel (where 5s still breaks)."))
+    return L
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dirs", nargs="+")
@@ -302,7 +347,7 @@ def main():
         else:
             L += ["(not run yet)", ""]
 
-    gate_rows, np_rows, unf_rows, cmp_rows, ugate_rows, upool = [], [], [], [], [], []
+    gate_rows, np_rows, unf_rows, cmp_rows, ugate_rows, upool, spool = [], [], [], [], [], [], []
     for rd in a.run_dirs:
         tag = os.path.basename(os.path.normpath(rd))
         keys = question_keys(rd, a.heldout, a.n)
@@ -316,7 +361,8 @@ def main():
         if ck:
             recs.update({k: v for k, v in ck.items() if k[0] in keys})
         L += [f"## {tag}", ""]
-        model_table(tag, recs, keys, OURS + ORACLE + METHODS, L)
+        model_table(tag, recs, keys, OURS + NEW + ORACLE + METHODS, L)
+        spool.append((tag, recs, keys))
         L.append("")
         nli = paired(recs, keys, "B:migres+nli", "B:migres", W_ALL)
         if nli:
@@ -330,7 +376,7 @@ def main():
         # paired differences against 2r (positive: the method does better than 2r)
         L += ["Paired differences, pp (95% CI): method − 2r on the whole KB and on the gaps, and method − 4u.", "",
               "| method | method − 2r | method − 2r, gaps only | method − 4u |", "|---|---|---|---|"]
-        for m in METHODS + ("4u", "4p", "4un"):
+        for m in METHODS + ("4u", "4p", "4un") + NEW:
             p1, p2, p3 = (paired(recs, keys, m, "2r", W_ALL), paired(recs, keys, m, "2r", W_GAP),
                           paired(recs, keys, m, "4u", W_ALL) if m != "4u" else None)
             if p1 or p3:
@@ -359,12 +405,12 @@ def main():
             if a.ckpt_dir and os.path.isdir(os.path.join(a.ckpt_dir, "baselines_unfiltered")):
                 urecs.update({k: x for k, x in load_scores(os.path.join(a.ckpt_dir, "baselines_unfiltered")).items()
                               if k[0] in ukeys})
-            for m in ("4u", "4un") + METHODS:
+            for m in ("4u", "4un") + NEW + METHODS:
                 pf, pu = paired(recs, keys, m, "2r", W_ALL), paired(urecs, ukeys, m, "2r", W_ALL)
                 if pf or pu:
                     unf_rows.append((tag, m, pf, pu))
             L += [f"Unfiltered sample ({len(ukeys)} questions, none of the selection's filters):", ""]
-            model_table(tag + " (unfiltered)", urecs, ukeys, ("2r", "4u", "4un", "4ung") + ORACLE + METHODS, L)
+            model_table(tag + " (unfiltered)", urecs, ukeys, ("2r", "4u", "4un", "4ung") + NEW + ORACLE + METHODS, L)
             L.append("")
             upool.append((tag, urecs, ukeys))
             ugate_rows.append((tag, paired(urecs, ukeys, "4ug", "2r", W_GAP), paired(urecs, ukeys, "4ug", "4u", W_GAP),
@@ -398,6 +444,7 @@ def main():
                 L.append(f"| {tag} | {fmt_diff(g)} | {fmt_diff(gn)} | {fmt_diff(v)} | {fmt_diff(gv)} |")
     if upool:
         L += unfiltered_means(upool, len(gate_rows), passed, measured, a.gate)
+    L += method_section(upool, spool, len(gate_rows))
     L += ["", "## Design check 2 — the KB connection (NP: nothing is missing)", "",
           f"A method that is far below 2r on NP fails at reading the KB, not at the gaps: its gap numbers say little "
           f"until that is fixed (flag: more than {a.np_margin:.0f} pp below).", "",

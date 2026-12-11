@@ -76,6 +76,7 @@ class OracleLLM:
         give_up = act("finish") if stage1 else "<answer>unknown</answer>"
         can_search = "- search:" in sys
         fill, find = "- kb_fill:" in sys, "- find:" in sys          # conditions 4 / 4u and 4p
+        chain = "- kb_chain:" in sys                                  # conditions 5s, 5sn
         add = "verified" if "cited passage" in sys else ("generated" if "own knowledge" in sys else None)
         gap_rule = "<missing>" in sys
         acts = []
@@ -138,6 +139,11 @@ class OracleLLM:
                            passage_id=f"P{pid}")
             return None
 
+        if chain:     # the gold chain as slots, once; then the bound value of the last variable
+            if not any(n == "kb_chain" for n, _ in acts):
+                return act("kb_chain", slots=[[inst.title0, r1, "?a"], ["?a", r2, "?b"]])
+            m = re.search(r"\?b = (.+?)   \(", obs)
+            return f"<answer>{m.group(1)}</answer>" if m else give_up
         if not looked:
             return act("kb_lookup", entity=inst.title0)
         step = solve_hop(inst.title0, r1, d)

@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.13"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); this version: adds 4ung (4un + the gold names; others unchanged)
+PROMPT_VERSION = "v5.14"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); this version: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -260,6 +260,35 @@ for _c in ("4ug", "4uv", "4ugv"):
 #       of that the sentence was, and a naming method would be built on whichever base does better there.
 CONDITIONS["4ung"] = dict(CONDITIONS["4un"], oracle_name=True)
 RULES["4ung"] = RULES["4un"]
+
+# The question as a chain of KB slots with variables (DESIGN 13.11). The agent writes the chain once, e.g.
+#   [["<entity in the question>", "director", "?a"], ["?a", "country of citizenship", "?b"]]
+# and the run resolves the slots in order: from the KB when it has the fact, else by the kb_fill procedure of
+# 4un on exactly that slot; a variable is bound only to a value the KB or a passage gave. A chain starts from an
+# entity named in the question; a name the agent typed for a variable is refused (kbgap/agent.py, kb_chain).
+# Why: in 4u/4un most missing facts were never named because the agent put a guessed entity where the missing
+# value goes (a guessed director, a namesake) and asked about the next hop (DESIGN 13.10). A blank slot names
+# the missing fact by itself, and a variable leaves no place for the guess.
+#   5s : base 4un (no KB-only sentence); if a slot stays unbound after retries, the agent may answer from its own
+#        knowledge (on natural questions a guess is sometimes right, and 2r gets those)
+#   5sn: the same without that way out: a slot that stays unbound -> answer "unknown"
+CONDITIONS.update({
+    "5s":  dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="chain", verify=False),
+    "5sn": dict(search=False, add="fill", gap=False, hint=False, full_kb=False, fill="chain", verify=False),
+})
+TOOL_DOCS["kb_chain"] = ('kb_chain: resolve the question as a chain of KB slots. Each slot is [subject, relation, '
+                         '?variable]: the subject is an entity named in the question or a variable bound by an earlier '
+                         'slot, the relation is one from the list when one fits. Each slot is answered from the KB, or '
+                         'looked up in Wikipedia passages and added to the KB when the KB lacks it, and its variable is '
+                         'bound to the value found. Returns the bound values, or the slot that could not be filled. '
+                         'args: {"slots": [["<entity in the question>", "<relation>", "?a"], ["?a", "<relation>", "?b"]]}')
+_CHAIN = ("The KB may be incomplete. Write the question as a chain of KB slots and call kb_chain: start from an "
+          "entity named in the question and put a variable (?a, ?b, ...) wherever you do not have the entity or "
+          "value yet. Never put a name you have not seen in the KB or in a kb_chain result in place of a variable. "
+          "For a question about two entities, write one chain for each. Answer from the bound values. If a slot "
+          "stays unbound, try another relation or another name for the entity from the question.")
+RULES["5s"] = _CHAIN + " If it still stays unbound, you may answer from your own knowledge."
+RULES["5sn"] = _CHAIN + ' If it still stays unbound, answer "unknown".'
 MISSING_HOPS = {"NP": (), "NA": (1,), "NB": (2,), "NN": (1, 2)}
 
 
@@ -342,6 +371,8 @@ def tools_for(condition: str) -> list[str]:
         return aug_tools(condition)
     if c.get("fill") == "kb":
         return ["kb_lookup", "kb_fill"]
+    if c.get("fill") == "chain":
+        return ["kb_lookup", "kb_chain"]
     if c.get("fill") == "passages":
         return ["kb_lookup", "find", "read"]
     if c.get("kb") == "none":
