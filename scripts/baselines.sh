@@ -22,7 +22,10 @@
 #        d  B:gog
 #        e  B:dom
 #        f  design check 3 (UNF_N > 0): UNF_N unfiltered questions per category (none of the selection's filters),
-#           2r and 4u and the methods in UNF_METHODS, in runs/<model>-w18/trainkb_unfiltered and baselines_unfiltered
+#           UNF_CONDS (2r, 4u, 4un, 4ung), the oracle ladder and the methods in UNF_METHODS, in
+#           runs/<model>-w18/trainkb_unfiltered and baselines_unfiltered. The ladder runs there too, because the first
+#           run showed that the selection favours filling; 4un and 4ung (4un + gold names) say whether 4u's
+#           "Answer only from facts that are in the KB" is what costs it there (DESIGN 13.9)
 #   3  semantic scores of every new record (judge: the main model, as for every other run)
 #   4  report: runs/baselines_summary.md. Design check 2, the KB connection, is read there: on NP (nothing is
 #      missing) a KG method far below 2r fails at the KB, not at the gaps.
@@ -33,6 +36,8 @@
 #   first and read the conversations it prints before spending the full budget.
 #   REPORT_ONLY=1 prints the report again. SKIP_CKPT=1 leaves out stage 1 (e.g. to rerun one method:
 #   SKIP_CKPT=1 ORACLE_CONDS= BL_METHODS=migres UNF_METHODS=migres bash scripts/baselines.sh).
+#   The main model first (it decides the gate), then the others' unfiltered ladders without their methods:
+#   SKIP_CKPT=1 OTHER_MODELS= bash scripts/baselines.sh; SKIP_CKPT=1 BL_METHODS= UNF_METHODS= bash scripts/baselines.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source scripts/env.sh
@@ -55,6 +60,7 @@ SR1_CKPT=${SR1_CKPT:-PeterJinGo/SearchR1-nq_hotpotqa_train-qwen2.5-7b-em-ppo-v0.
 SR1_REPRO_N=${SR1_REPRO_N:-1000}
 UNF_N=${UNF_N:-50}
 UNF_METHODS=${UNF_METHODS-"sr1 gog dom"}
+UNF_CONDS=${UNF_CONDS-2r,4u,4un,4ung}
 UNF_SEED=${UNF_SEED:-7}
 BL_WORKERS=${BL_WORKERS:-32}
 BL_BUDGET_MIN=${BL_BUDGET_MIN:-600}
@@ -157,7 +163,7 @@ unfiltered_run () {   # model: design check 3
   "$PY" scripts/run_trainkb.py --data-dir "$TK_DATA" --ref-data-dir "$W18_DATA" --out "$RUNS_DIR/$t/trainkb_unfiltered" \
       --model "$m" --base-url "http://localhost:$PORT/v1" --n "$UNF_N" --seed "$UNF_SEED" --cats NP,NA,NB,NN \
       --workers "$WORKERS" --save-messages --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" --free-writes \
-      --unfiltered --conds "$(conds_all 2r,4u)" --deadline "$DEADLINE" ${think[@]+"${think[@]}"} 2>&1 \
+      --unfiltered --conds "$(conds_all "$UNF_CONDS${ORACLE_CONDS:+,$ORACLE_CONDS}")" --deadline "$DEADLINE" ${think[@]+"${think[@]}"} 2>&1 \
     | grep --line-buffered -E "^\[(select|heldout|episodes|error)\]|Traceback|Error" || return 1
   local meth
   for meth in $UNF_METHODS; do
@@ -170,7 +176,7 @@ unfiltered_run () {   # model: design check 3
 MODELS=(); for m in $OTHER_MODELS; do MODELS+=("$m"); done; MODELS+=("$MAIN_MODEL")
 if [ -z "${REPORT_ONLY:-}" ]; then
   echo "[baselines] prompts: $(grep -m1 -o 'PROMPT_VERSION = "[^"]*"' kbgap/prompts.py)   models: ${MODELS[*]}   per category: $BL_N"
-  echo "[baselines] methods: $BL_METHODS   oracle: ${ORACLE_CONDS:-none}   checkpoint: $SR1_CKPT   unfiltered: $UNF_N ($UNF_METHODS)"
+  echo "[baselines] methods: ${BL_METHODS:-none}   oracle: ${ORACLE_CONDS:-none}   checkpoint: $SR1_CKPT   unfiltered: $UNF_N ($UNF_CONDS; ${UNF_METHODS:-no methods})"
   echo "[baselines] budget: $BL_BUDGET_MIN min (no stage starts after $(( BL_BUDGET_MIN - BL_RESERVE_MIN )) min)"
   stage "0a clones of the methods" bash scripts/baselines_fetch.sh
   stage "0b packages" deps

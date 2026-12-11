@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.12"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); this version: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh)
+PROMPT_VERSION = "v5.13"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); this version: adds 4ung (4un + the gold names; others unchanged)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -255,6 +255,11 @@ CONDITIONS.update({
 })
 for _c in ("4ug", "4uv", "4ugv"):
     RULES[_c] = _FILL
+# 4ung: 4un + the names of 4ug: the gold names on the base without "Answer only from facts that are in the KB."
+#       scripts/baselines.sh runs it on the unfiltered questions, where 4u fell below 2r: 4ung - 4ug says how much
+#       of that the sentence was, and a naming method would be built on whichever base does better there.
+CONDITIONS["4ung"] = dict(CONDITIONS["4un"], oracle_name=True)
+RULES["4ung"] = RULES["4un"]
 MISSING_HOPS = {"NP": (), "NA": (1,), "NB": (2,), "NN": (1, 2)}
 
 

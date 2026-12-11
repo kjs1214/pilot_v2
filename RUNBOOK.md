@@ -605,7 +605,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 설정: `VERIFY_BUDGET_MIN`, `OTHER_MODELS`, `EXTRA_MODELS`·`EXTRA_CONDS`(빈 값이면 `4`를 안 돌림), `MIN_HELDOUT`, `REPORT_ONLY=1`(보고서만 다시),
 `NO_SHOW=1`(대화 생략). CPU에서 흐름만 점검: `fill.sh`를 가짜 모델로 돌린 뒤 `MOCK_LLM=1 VERIFY_N=40 MIN_HELDOUT=5 bash scripts/verify4u.sh`.
 
-### 공개 방법과 비교, 4u의 상한 사다리, 설계 점검: `scripts/baselines.sh` (프롬프트 v5.12)
+### 공개 방법과 비교, 4u의 상한 사다리, 설계 점검: `scripts/baselines.sh` (프롬프트 v5.13)
 
 공개된 방법 넷을 **그 방법의 원본 코드로**, 우리와 같은 문항·KB·말뭉치·검색기·모델에서 돌린다. 같은 문항에서 `4u`의 상한
 사다리(`4ug`·`4uv`·`4ugv`)를 돌리고, 설계 자체가 맞는지 보는 점검 셋을 같이 돌린다. `verify4u.sh`가 끝나 있어야 한다
@@ -634,6 +634,10 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
   멀면 아래 숫자를 믿기 전에 검색기·프롬프트부터 본다. ② KB 연결: NP(빠진 것 없음)에서 KG 방법이 `2r`보다 20pp 넘게 낮으면
   어댑터 문제로 본다(기록의 trace를 연다). ③ 선택 편향: 선택 필터를 하나도 안 거친 문항 `UNF_N`(50)개씩에서 `2r`·`4u`와 방법들을
   다시 돌려, `방법 − 2r`이 선택 문항과 같은 방향인지 본다(`runs/<모델>-w18/trainkb_unfiltered`, `baselines_unfiltered`).
+  무필터 문항에는 상한 사다리와 `4un`, `4ung`(`4un` + 정답 이름, v5.13)도 돌린다(`UNF_CONDS`, 기본 `2r,4u,4un,4ung`).
+  첫 실행에서 선택이 채우기 쪽에 유리하다고 나와서(`4u − 2r`의 부호가 뒤집힘), 관문이 선택 없이도 서는지 본다. 읽는 규칙은
+  DESIGN 13.9: 바탕은 `4u`·`4un` 중 오라클 없이 높은 쪽, "바탕 + 정답 이름 − 2r"(빈칸 갈래)의 모델 평균이 +5pp 이상이어야
+  이름 대기 방법을 만든다(선택 문항의 관문과 둘 다). 보고서의 "Means over the models" 표 아래 줄이 판정이다.
 - **순서:** 0 코드 받기·패키지·검색 서버·무필터 문항 → 1 체크포인트(점검 ①, 그다음 모든 모델의 문항) → 2 모델마다 서버 한 번
   띄우고 상한 사다리 → `sr1` → `migres` → `gog` → `dom` → 점검 ③ (주 모델은 마지막, 그대로 채점기로 씀) → 3 의미 채점 → 4 보고서.
 - **GPU:** 32B 모델은 `gpu_memory_utilization` 0.90(재순위 모델 자리), 14B급은 0.62. 첫 실행 때 bge 모델들, 체크포인트
@@ -645,11 +649,19 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 KB 사실을 실제로 보는지(GoG·DoM의 `records`/`kg_results`에 트리플이 있는지), 답을 뽑는지(`prediction`이 비지 않는지),
 실패(`failed`)가 없는지 확인한 뒤 본 실행을 돌린다. 본 실행 시간은 DRY 로그의 문항당 시간으로 어림한다.
 
-VESSL Job(설정은 앞과 같다):
+VESSL Job(설정은 앞과 같다). 처음 돌릴 때(시운전):
 
 ```bash
 bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; DRY=1 bash scripts/baselines.sh'
 ```
+
+첫 실행 뒤 이어 돌릴 때: 주 모델을 먼저 다 돌리고(관문을 정하는 모델이라 시간 한도에 잘리지 않게), 그다음 나머지 모델의 무필터 사다리만 돌린다. phi-4의 남은 방법(MIGRES 나머지·`migres+nli`·GoG·DoM, 무필터 방법)은 결정에 쓰이지 않아 뒤로 미룬다:
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; export SKIP_CKPT=1; OTHER_MODELS= bash scripts/baselines.sh || true; BL_METHODS= UNF_METHODS= bash scripts/baselines.sh'
+```
+
+남은 방법은 나중에 `SKIP_CKPT=1 bash scripts/baselines.sh` 하나로 돈다(끝난 것은 건너뛴다).
 
 본 실행은 마지막의 `DRY=1 `을 뺀다. 로그 끝의 `runs/baselines_summary.md`부터 읽는다.
 
@@ -661,6 +673,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 | oracle ladder | 관문 통과 여부. `4u+gold values − 4u`가 크면 막힌 곳은 검색·읽기, `4u+gold names − 4u`가 크면 이름 대기 |
 | Design check 2 | `CHECK the KB adapter`가 뜬 방법은 trace부터 본다 |
 | Design check 3 | 선택 문항과 무필터 문항에서 `방법 − 2r`의 방향이 같으면 선택이 KB를 쓰는 조건 쪽으로 기울지 않았다는 뜻 |
+| Means over the models | 무필터 문항의 사다리를 모델 평균으로(같은 문항이라 함께 다시 뽑은 구간). 마지막 줄이 DESIGN 13.9의 판정 |
 
 설정: `BL_N`, `BL_METHODS`(예: `"sr1 gog"`), `ORACLE_CONDS`(빈 값이면 안 돌림), `SR1_CKPT`, `SR1_REPRO_N`, `UNF_N`(0이면 점검 ③ 생략),
-`UNF_METHODS`(기본 `sr1 gog dom`: MIGRES는 비싸서 점검 ③에서 뺌), `MIGRES_NLI`(기본 `off`, `auto`/`on`), `BL_BUDGET_MIN`, `OTHER_MODELS`, `REPORT_ONLY=1`(보고서만 다시), `SHOW=1`(대화 출력).
+`UNF_METHODS`(기본 `sr1 gog dom`: MIGRES는 비싸서 점검 ③에서 뺌), `UNF_CONDS`(기본 `2r,4u,4un,4ung`), `MIGRES_NLI`(기본 `off`, `auto`/`on`), `BL_BUDGET_MIN`, `OTHER_MODELS`, `REPORT_ONLY=1`(보고서만 다시), `SHOW=1`(대화 출력).

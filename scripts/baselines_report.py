@@ -31,6 +31,7 @@ ORACLE = ("4ug", "4uv", "4ugv")
 METHODS = ("B:sr1", "B:sr1ckpt", "B:migres", "B:migres+nli", "B:migres+kb", "B:gog", "B:dom")
 NAMES = {"2r": "2r (search + go back to the KB)", "4p": "4p (named search, passages)", "4un": "4un (fill, no KB-only rule)",
          "4u": "4u (fill procedure, not confirmed)", "4ug": "4u + gold names", "4uv": "4u + gold values", "4ugv": "4u + both",
+         "4ung": "4un + gold names (unfiltered only)",
          "B:sr1": "Search-R1 loop, this model", "B:sr1ckpt": "Search-R1 checkpoint (7B, RL)",
          "B:migres": "MIGRES (entailment filter off)", "B:migres+nli": "MIGRES with its entailment filter (14B only)",
          "B:migres+kb": "MIGRES + KB facts", "B:gog": "GoG", "B:dom": "DoM (hybrid)"}
@@ -127,6 +128,49 @@ def paired(recs, keys, a, b, w, B=2000, seed=0):
     return est, boots[int(0.025 * B)], boots[int(0.975 * B) - 1], sum(len(x) for x in by.values())
 
 
+def pooled(rows, a, b, w, B=2000, seed=0):
+    """Mean over models of weighted acc(a) - acc(b), on the questions every model in `rows` [(recs, keys)] has both
+    records for. The unfiltered questions are the same for every model, so the 95% interval resamples questions
+    jointly (within each category) and keeps what the models share."""
+    common, cat_of = None, {}
+    for recs, keys in rows:
+        cat_of.update(keys)
+        ks = {k for k, c in keys.items() if c in w and (k, a) in recs and (k, b) in recs}
+        common = ks if common is None else common & ks
+    if not common:
+        return None
+    by = defaultdict(list)
+    for k in sorted(common):
+        by[cat_of[k]].append(k)
+    diffs = [{k: recs[(k, a)]["score"] - recs[(k, b)]["score"] for k in common} for recs, _ in rows]
+
+    def stat(sample):
+        tot = 0.0
+        for d in diffs:
+            num = den = 0.0
+            for c, ks in sample.items():
+                if ks:
+                    num += w[c] * sum(d[k] for k in ks) / len(ks)
+                    den += w[c]
+            tot += 100 * num / den
+        return tot / len(diffs)
+    est = stat(by)
+    rng = random.Random(seed)
+    boots = sorted(stat({c: [rng.choice(ks) for _ in ks] for c, ks in by.items()}) for _ in range(B))
+    return est, boots[int(0.025 * B)], boots[int(0.975 * B) - 1], sum(len(ks) for ks in by.values())
+
+
+def mean_independent(ps):
+    """Mean of per-model differences on different questions: interval from the per-model intervals (independent)."""
+    ps = [p for p in ps if p is not None]
+    if not ps:
+        return None
+    k = len(ps)
+    est = sum(p[0] for p in ps) / k
+    se = math.sqrt(sum(((p[2] - p[1]) / 3.92) ** 2 for p in ps)) / k
+    return est, est - 1.96 * se, est + 1.96 * se, sum(p[3] for p in ps)
+
+
 def fmt(x, d=1):
     return "—" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:.{d}f}"
 
@@ -163,6 +207,52 @@ def show(run_dir, chars):
         r = next((x for x in rows if x.get("error") is None), rows[0])
         print(f"\n======== {fn}  {r['key']}  prediction: {r.get('prediction')!r}  error: {r.get('error')}")
         print(json.dumps(r.get("trace"), ensure_ascii=False, indent=1)[:chars])
+
+
+def unfiltered_means(upool, n_models, passed, measured, gate):
+    """DESIGN 13.9 (fixed before the second run): the ladder's means over the models on the unfiltered questions,
+    the base (4u or 4un, whichever is higher without an oracle) and the gate on these questions."""
+    def rows_with(a, b):
+        return [(r, k) for _, r, k in upool if any((kk, a) in r and (kk, b) in r for kk in k)]
+
+    L = ["", "Means over the models on the unfiltered questions (the same questions for every model; the intervals "
+             "resample them jointly):", "", "| quantity | categories | mean, pp (95% CI) | models |", "|---|---|---|---|"]
+    out = {}
+    for key, label, a, b, w, cats in (
+            ("4u", "4u − 2r", "4u", "2r", W_ALL, "whole KB"),
+            ("4un", "4un − 2r", "4un", "2r", W_ALL, "whole KB"),
+            ("4ug", "4ug − 2r (4u + gold names)", "4ug", "2r", W_GAP, "gaps"),
+            ("4ung", "4ung − 2r (4un + gold names)", "4ung", "2r", W_GAP, "gaps"),
+            ("kbonly", "4ung − 4ug (the KB-only sentence left out, names given)", "4ung", "4ug", W_GAP, "gaps"),
+            ("name", "4ug − 4u (what naming costs)", "4ug", "4u", W_GAP, "gaps"),
+            ("value", "4uv − 4u (what search and reading cost)", "4uv", "4u", W_GAP, "gaps"),
+            ("both", "4ugv − 4u (both)", "4ugv", "4u", W_GAP, "gaps")):
+        rows = rows_with(a, b)
+        p = pooled(rows, a, b, w) if rows else None
+        out[key] = (p, len(rows))
+        L.append(f"| {label} | {cats} | {fmt_diff(p)} | {len(rows)} |")
+    (pu, nu), (pn, nn) = out["4u"], out["4un"]
+    base = "4un" if (pu and pn and nu == nn and pn[0] > pu[0]) else "4u"
+    g, ng = out["4ug" if base == "4u" else "4ung"]
+    L += ["", f"DESIGN 13.9: the base is {base} (the higher of 4u and 4un on the whole KB, no oracle). "
+              f"Gate on these questions: {base} + gold names − 2r on the gaps, mean of all {n_models} models, "
+              f">= {gate:+.1f} pp."]
+    if g is None or ng < n_models:
+        L.append(f"Not decided yet: {ng} of {n_models} models have it.")
+    else:
+        ok = g[0] >= gate
+        sel = passed >= math.ceil(0.75 * n_models) if measured == n_models else None   # 13.3: three of four
+        L.append(f"Mean {g[0]:+.1f} pp: {'pass' if ok else 'fail'} on the unfiltered questions. "
+                 + ("The held-out gate (13.3) is not decided yet." if sel is None else
+                    f"With the held-out gate ({passed} of {measured}, {'pass' if sel else 'fail'}): "
+                    + ("build the naming method, on " + base + "." if (ok and sel) else
+                       "do not build the naming method" + (" (it stands only on the selected questions)." if sel else ".")))
+                 )
+        (pv, _), (pg, _) = out["value"], out["name"]
+        if pv and pg:
+            L.append("Where it is stuck on these questions (13.3's reading, on the means): "
+                     + ("search and reading" if pv[0] > pg[0] else "naming") + f" ({pv[0]:+.1f} vs {pg[0]:+.1f}).")
+    return L
 
 
 def main():
@@ -212,7 +302,7 @@ def main():
         else:
             L += ["(not run yet)", ""]
 
-    gate_rows, np_rows, unf_rows, cmp_rows = [], [], [], []
+    gate_rows, np_rows, unf_rows, cmp_rows, ugate_rows, upool = [], [], [], [], [], []
     for rd in a.run_dirs:
         tag = os.path.basename(os.path.normpath(rd))
         keys = question_keys(rd, a.heldout, a.n)
@@ -254,7 +344,7 @@ def main():
         gn = paired(recs, keys, "4ug", "4u", W_GAP)
         gate_rows.append((tag, g, gn, v, gv))
         by2r = acc(recs, keys, "2r", ("NP",))["NP"]
-        for m in KG_METHODS + ("B:sr1",):
+        for m in KG_METHODS:                      # Search-R1 has no KB: NP tests no adapter of it
             bym = acc(recs, keys, m, ("NP",))["NP"]
             if by2r and bym:
                 np_rows.append((tag, m, 100 * sum(bym) / len(bym), 100 * sum(by2r) / len(by2r), len(bym)))
@@ -269,13 +359,16 @@ def main():
             if a.ckpt_dir and os.path.isdir(os.path.join(a.ckpt_dir, "baselines_unfiltered")):
                 urecs.update({k: x for k, x in load_scores(os.path.join(a.ckpt_dir, "baselines_unfiltered")).items()
                               if k[0] in ukeys})
-            for m in ("4u",) + METHODS:
+            for m in ("4u", "4un") + METHODS:
                 pf, pu = paired(recs, keys, m, "2r", W_ALL), paired(urecs, ukeys, m, "2r", W_ALL)
                 if pf or pu:
                     unf_rows.append((tag, m, pf, pu))
             L += [f"Unfiltered sample ({len(ukeys)} questions, none of the selection's filters):", ""]
-            model_table(tag + " (unfiltered)", urecs, ukeys, ("2r", "4u") + METHODS, L)
+            model_table(tag + " (unfiltered)", urecs, ukeys, ("2r", "4u", "4un", "4ung") + ORACLE + METHODS, L)
             L.append("")
+            upool.append((tag, urecs, ukeys))
+            ugate_rows.append((tag, paired(urecs, ukeys, "4ug", "2r", W_GAP), paired(urecs, ukeys, "4ug", "4u", W_GAP),
+                               paired(urecs, ukeys, "4uv", "4u", W_GAP), paired(urecs, ukeys, "4ugv", "4u", W_GAP)))
 
     L += ["## The oracle ladder of 4u (gaps only, pp, 95% CI)", "",
           f"Gate written before the run: if knowing the names of the missing facts does not lift 4u at least "
@@ -288,10 +381,23 @@ def main():
         passed += ok
         L.append(f"| {tag} | {fmt_diff(g)} | {fmt_diff(gn)} | {fmt_diff(v)} | {fmt_diff(gv)} | "
                  f"{'pass' if ok else ('—' if g is None else 'fail')} |")
+    if len(gate_rows) > 1 and any(r[i] is not None for r in gate_rows for i in range(1, 5)):
+        cols = [mean_independent([r[i] for r in gate_rows]) for i in range(1, 5)]
+        L.append("| mean of the models (each on its own questions) | " + " | ".join(fmt_diff(c) for c in cols) + " | |")
     measured = sum(g is not None for _, g, _, _, _ in gate_rows)
     if measured:
         L += ["", f"Gate passed for {passed} of {measured} models"
                   + (f" ({len(gate_rows) - measured} without 2r or 4ug episodes yet)." if measured < len(gate_rows) else ".")]
+    if any(g is not None for _, g, _, _, _ in ugate_rows):
+        L += ["", "The same ladder on the unfiltered questions (no selection filter; the gate is decided above, this "
+                  "says whether it holds without the selection):", "",
+              "| model | 4u+gold names − 2r | 4u+gold names − 4u | 4u+gold values − 4u | 4u+both − 4u |",
+              "|---|---|---|---|---|"]
+        for tag, g, gn, v, gv in ugate_rows:
+            if g is not None or v is not None:
+                L.append(f"| {tag} | {fmt_diff(g)} | {fmt_diff(gn)} | {fmt_diff(v)} | {fmt_diff(gv)} |")
+    if upool:
+        L += unfiltered_means(upool, len(gate_rows), passed, measured, a.gate)
     L += ["", "## Design check 2 — the KB connection (NP: nothing is missing)", "",
           f"A method that is far below 2r on NP fails at reading the KB, not at the gaps: its gap numbers say little "
           f"until that is fixed (flag: more than {a.np_margin:.0f} pp below).", "",
