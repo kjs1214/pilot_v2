@@ -669,7 +669,7 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; SKIP_CKPT=1 BL_METHODS= UNF_METHODS= ORACLE_CONDS=5s,5sn UNF_CONDS=2r,4un,4ung UNF_N=150 bash scripts/baselines.sh'
 ```
 
-보고서의 "The method" 절 마지막 줄이 13.11의 판정이다. 어디서 깨지는지는 `funnel.py --conds 4un,5s,5sn`.
+보고서의 "The method" 절 마지막 줄이 13.11의 판정이다. 어디서 깨지는지는 `python scripts/funnel.py runs --sub trainkb_unfiltered --conds 4un,5s,5sn`, 칸 사슬을 어떻게 썼는지는 `scripts/chain_stats.py`, 검색량은 `scripts/search_stats.py`(셋 다 기록만 읽는다).
 
 본 실행은 마지막의 `DRY=1 `을 뺀다. 로그 끝의 `runs/baselines_summary.md`부터 읽는다.
 
@@ -685,3 +685,47 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 
 설정: `BL_N`, `BL_METHODS`(예: `"sr1 gog"`), `ORACLE_CONDS`(빈 값이면 안 돌림), `SR1_CKPT`, `SR1_REPRO_N`, `UNF_N`(0이면 점검 ③ 생략),
 `UNF_METHODS`(기본 `sr1 gog dom`: MIGRES는 비싸서 점검 ③에서 뺌), `UNF_CONDS`(기본 `2r,4u,4un,4ung`), `MIGRES_NLI`(기본 `off`, `auto`/`on`), `BL_BUDGET_MIN`, `OTHER_MODELS`, `REPORT_ONLY=1`(보고서만 다시), `SHOW=1`(대화 출력).
+
+### 새 무필터 문항에서 5c 판정: `scripts/heldout5c.sh` (프롬프트 v5.15)
+
+`5c`·`5cn`은 `5s`·`5sn`에서 `kb_lookup`을 뺀 것이다(DESIGN 13.13). 13.12의 진단에서 phi-4는 질문의 엔티티를 `kb_lookup`으로
+찾다가 "KB에 없다"를 받으면 `kb_chain`을 부르지 않고 끝냈다(무필터 빈칸에서 호출 19%). `5c`는 도구를 `kb_chain` 하나로 줄이고
+지시문에 "kb_chain은 칸마다 KB를 먼저 보고 없을 때만 문단을 찾으니, KB에 없을 것 같아도 부르라"를 넣었다. 그 결과 둘이 같이
+바뀐다: "Similar names" 목록의 이름은 칸의 주어가 될 수 없고(목록을 주던 `kb_lookup`이 없다), 질문 괄호 안의 이름("One Love
+(Carlene Carter Song)"의 Carlene Carter)은 주어가 될 수 있다. 다른 조건의 프롬프트는 그대로다.
+
+- **문항:** 무필터 seed 7 순서에서 갈래별 151번째부터, 이전 실행이 한 번이라도 건드린 문항을 빼고 앞 `HO_N`(150)개.
+  "건드린 문항"은 어느 모델이든 `episodes.jsonl`과 `selection.jsonl`의 모든 줄(선택에서 걸러진 문항 포함)이다. 선택은 섞은 순서의
+  앞에서부터 시도하므로 시도한 문항을 통째로 빼야 남은 문항이 무작위로 남는다(통과한 문항만 빼면 필터를 통과하는 문항이 덜 남는다).
+  목록은 첫 실행이 `runs/heldout_used_qids.json`에 쓰고, 다시 돌려도 그 목록을 쓴다(같은 문항). 네 모델이 같은 문항.
+  기록: `runs/<모델>-w18/trainkb_heldout/`. 갈래에 남은 문항이 150보다 적으면 남은 것을 다 쓰고, `HO_MIN`(100)보다 적으면 멈춘다
+  (이 확인은 검색 서버를 띄우기 전, 맨 처음에 한다: 로그의 `[pool]` 줄).
+- **관문(돌리기 전에 정함):** phi-4로 13.12에서 본 무필터 빈칸 문항의 갈래별 앞 34개(102문항)에 `5c`만 돌린다. `kb_chain`을
+  한 번이라도 부른 문항이 50% 미만이면 Job을 거기서 멈춘다(20분 안팎). 같은 문항의 13.12 `5s` 호출률과 정답률을 옆에 찍는다.
+- **조건:** 모델마다 `2r`·`5c`를 먼저 모든 문항에, 그다음 `4un`·`4ung`·`5cn`. phi-4부터, 주 모델은 마지막(그대로 채점기로 씀).
+- **판정(DESIGN 13.13, 13.11과 같은 규칙):** 네 모델 평균 `5c − 2r`이 빈칸에서 +3.0%p 이상이고 95% 구간이 0 위, KB 전체에서 0 이상.
+- **시간:** 8~9시간(관문, 채점 포함), 크레딧 15~17(시간당 1.85). 한도 `HO_BUDGET_MIN`(720분): 690분이 지나면 새 에피소드를
+  시작하지 않고 채점과 보고서는 돈다. 남은 것은 같은 명령으로 이어 돈다. 아끼려면 `HO_REST=4un`(`4ung`·`5cn` 생략, 5~6시간).
+
+VESSL Job(설정은 앞과 같다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/heldout5c.sh'
+```
+
+로그 끝의 `runs/heldout_summary.md`부터 읽는다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| 1. Gate | phi-4가 `5c`에서 `kb_chain`을 부른 비율과 같은 문항의 `5s`(13.12). `STOP`이면 그 뒤는 돌지 않았다 |
+| 2. Means | 네 모델 평균. 첫 두 줄이 판정에 쓰인다. `5c − 4un`(사슬의 몫), `4ung − 5c`(남은 이름 천장), `5c − 5cn`(퇴로의 값)은 보고만 |
+| 3. Per model | 모델별 값과 `kb_chain` 호출률. 관찰이고, 판정은 평균으로만 한다 |
+| 5. Cost | 문항당 도구 호출·검색·모델 호출, NP(KB에 다 있는 갈래)의 검색 |
+| 6. 표본 점검 | 새 문항과 13.12 문항에서 `2r` 정답률과 문항 유형이 비슷한지 |
+| Verdict | DESIGN 13.13의 판정. `Provisional`이 붙으면 채점이나 문항이 덜 된 것이니 같은 명령으로 마저 돌린다 |
+
+같은 로그에 칸 사슬(`runs/heldout_chain.md`), 검색량(`heldout_search.md`), 깔때기(`heldout_funnel.md`) 표가 이어 찍힌다.
+
+설정: `HO_N`, `HO_MIN`, `HO_OFFSET`, `HO_FIRST`·`HO_REST`, `GATE_MODEL`(빈 값이면 관문 없음), `GATE_N`, `GATE_MIN`, `HO_BUDGET_MIN`,
+`OTHER_MODELS`, `DRY=1`(갈래별 3문항, 관문 6문항, 관문으로 멈추지 않음), `REPORT_ONLY=1`(보고서만 다시). CPU에서 흐름만 점검:
+`MOCK_LLM=1`에 작은 데이터(`TK_DATA`, `W18_DATA`, `DATA_DIR`)와 작은 `HO_N`·`HO_OFFSET`·`GATE_N`.

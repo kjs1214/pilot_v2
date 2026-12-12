@@ -368,6 +368,8 @@ class Episode:
         self.bindings: dict = {}         # 5s, 5sn: variable of kb_chain -> value bound from the KB or a passage
         self.chain_log: list[dict] = []  # 5s, 5sn: one record per slot that kb_chain resolved or refused
         self.grounded_seen: list[str] = []   # 5s, 5sn: kb_lookup results for entities of the question / bound values
+        # 5c, 5cn: a name the question gives only in parentheses also counts as named in the question
+        self.chain_paren = bool(c.get("chain_paren"))
         self.fill_state: dict = {}       # (subject, relation) -> searches used and passages retrieved so far
         self.n_fill_search = 0           # searches made by kb_fill / find
         self.n_fill_llm = 0              # model calls of step 4 (reading the passages of one search)
@@ -748,18 +750,26 @@ class Episode:
         rec["result"] = "not_found" if st["tries"] >= len(queries) else "budget"
         return f"Not found: the passages searched do not state {s} | {r} | ?."
 
-    # -- 5s, 5sn: the question as a chain of KB slots with variables (DESIGN 13.11)
+    # -- 5s, 5sn: the question as a chain of KB slots with variables (DESIGN 13.11); 5c, 5cn (DESIGN 13.13)
     @staticmethod
-    def _plain(x) -> str:
-        """Lower case, no parentheses, letters and digits only: for "is this name in the question"."""
-        x = re.sub(r"\(.*?\)", " ", str(x or "")).lower()
+    def _plain(x, keep_paren: bool = False) -> str:
+        """Lower case, letters and digits only: for "is this name in the question". Text in parentheses is
+        dropped, or kept as words with keep_paren (5c, 5cn)."""
+        x = str(x or "") if keep_paren else re.sub(r"\(.*?\)", " ", str(x or ""))
+        x = x.lower()
         return " ".join(re.sub(r"[^0-9a-z\u00c0-\uffff]+", " ", x).split())
 
     def _named_in_question(self, name: str) -> bool:
-        """The subject a chain starts from: written as in the question, or a KB name of it that is."""
+        """The subject a chain starts from: written as in the question, or a KB name of it that is. 5c, 5cn also
+        read the words in the question's parentheses ("Carlene Carter" in "One Love (Carlene Carter Song)")."""
         q = f" {self._plain(self.inst.question)} "
         names = [name] + list(self.kb.resolve(name) or [])
-        return any(self._plain(n) and f" {self._plain(n)} " in q for n in names)
+        if any(self._plain(n) and f" {self._plain(n)} " in q for n in names):
+            return True
+        if not self.chain_paren:
+            return False
+        qk = f" {self._plain(self.inst.question, keep_paren=True)} "
+        return any(self._plain(n, keep_paren=True) and f" {self._plain(n, keep_paren=True)} " in qk for n in names)
 
     @staticmethod
     def _slots(args) -> list | None:
@@ -790,7 +800,9 @@ class Episode:
         anything else is refused, which is the point: a guessed entity cannot stand where the missing value goes
         (looking the guess up first does not make it count). Each slot goes through kb_fill (KB first, then
         the passages), so its searches count as tool calls exactly as in 4un; the variable is bound to the value
-        kb_fill read. Slots after an unbound variable that need it are not run."""
+        kb_fill read. Slots after an unbound variable that need it are not run.
+        5c, 5cn have no kb_lookup, so no name comes from a KB entry: a subject is a bound variable or value, or a
+        name in the question (words in its parentheses included)."""
         slots = self._slots(args)
         if not slots:
             return ('Error: kb_chain takes {"slots": [["<entity in the question>", "<relation>", "?a"], '
@@ -799,7 +811,7 @@ class Episode:
         used = 0                              # searches the slots made (the call itself pays for the first)
         lines = []
         bound_values = {self._plain(v) for v in self.bindings.values()}
-        seen = f" {self._plain(' '.join(self.grounded_seen))} "
+        seen = f" {self._plain(' '.join(self.grounded_seen))} " if "kb_lookup" in self.tools else "  "
         for i, (subj, rel, var) in enumerate(slots, start=1):
             log = dict(slot=i, subject=subj, relation=rel, variable=var, value=None, status=None)
             self.chain_log.append(log)
@@ -818,9 +830,13 @@ class Episode:
                 name = subj
             else:
                 log["status"] = "refused_subject"
-                lines.append(f'Slot {i} refused: "{subj}" is not named in the question, not a bound value and not in '
-                             "the KB entries of the question's entities. Start from an entity in the question and use "
-                             "a variable for every other entity.")
+                if "kb_lookup" in self.tools:
+                    lines.append(f'Slot {i} refused: "{subj}" is not named in the question, not a bound value and not '
+                                 "in the KB entries of the question's entities. Start from an entity in the question and "
+                                 "use a variable for every other entity.")
+                else:
+                    lines.append(f'Slot {i} refused: "{subj}" is not named in the question and not a bound value. '
+                                 "Start from an entity in the question and use a variable for every other entity.")
                 break
             log["subject_name"] = name
             if used >= 1 + max(budget0, 0):

@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.14"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); this version: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11)
+PROMPT_VERSION = "v5.15"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); v5.14: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11); this version: adds 5c 5cn, the chain with kb_chain as the only tool (others unchanged; DESIGN 13.13)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -289,6 +289,26 @@ _CHAIN = ("The KB may be incomplete. Write the question as a chain of KB slots a
           "stays unbound, try another relation or another name for the entity from the question.")
 RULES["5s"] = _CHAIN + " If it still stays unbound, you may answer from your own knowledge."
 RULES["5sn"] = _CHAIN + ' If it still stays unbound, answer "unknown".'
+
+# 5c, 5cn (DESIGN 13.13): 5s / 5sn with kb_chain as the only tool. In 5s, phi-4 and Qwen3-14B often looked the
+# question's entity up first, got 'No entity named ... in the KB' and then never called kb_chain (DESIGN 13.12).
+# Here there is no lookup to stop at: kb_chain checks the KB for every slot itself, and the rule says so.
+# The subject check takes names from the question (words in its parentheses included, e.g. "Carlene Carter" in
+# "One Love (Carlene Carter Song)") and from bound variables; names out of a lookup result ("Similar names: ...")
+# cannot arise, since there is no lookup. The sentence "Never put a name you have not seen ..." is left out: the
+# check enforces it, and it may have read as "do not start from an entity the KB lacks". kb_fill is unchanged.
+CONDITIONS.update({
+    "5c":  dict(CONDITIONS["5s"], lookup=False, chain_paren=True),
+    "5cn": dict(CONDITIONS["5sn"], lookup=False, chain_paren=True),
+})
+_CHAIN_C = ("The KB may be incomplete. Write the question as a chain of KB slots and call kb_chain: start from an "
+            "entity named in the question and put a variable (?a, ?b, ...) wherever you do not have the entity or "
+            "value yet. kb_chain looks every slot up in the KB itself and searches the passages only when the KB "
+            "lacks it, so call it even if you think the KB does not have the entity. For a question about two "
+            "entities, write one chain for each. Answer from the bound values. If a slot stays unbound, try another "
+            "relation or another name for the entity from the question.")
+RULES["5c"] = _CHAIN_C + " If it still stays unbound, you may answer from your own knowledge."
+RULES["5cn"] = _CHAIN_C + ' If it still stays unbound, answer "unknown".'
 MISSING_HOPS = {"NP": (), "NA": (1,), "NB": (2,), "NN": (1, 2)}
 
 
@@ -372,7 +392,7 @@ def tools_for(condition: str) -> list[str]:
     if c.get("fill") == "kb":
         return ["kb_lookup", "kb_fill"]
     if c.get("fill") == "chain":
-        return ["kb_lookup", "kb_chain"]
+        return ["kb_lookup", "kb_chain"] if c.get("lookup", True) else ["kb_chain"]     # 5c, 5cn: no lookup
     if c.get("fill") == "passages":
         return ["kb_lookup", "find", "read"]
     if c.get("kb") == "none":

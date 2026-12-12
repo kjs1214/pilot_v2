@@ -25,7 +25,9 @@ Baseline runs (scripts/baselines.sh): --only-qids FILE runs the questions listed
 order; --limit-per-cat N keeps the first N of each category (the questions the published methods run on). --unfiltered selects without any filter of stage 1: the first --n
 candidates per category of the seeded shuffle, whether or not the model answers them closed-book, a passage is
 judged to state the facts or the full KB is answered right (a design check: does the selection favour a method?).
-Use its own --out; the candidate passages stand in for the judged ones in stated_pids.
+Use its own --out; the candidate passages stand in for the judged ones in stated_pids. --offset K skips the first K
+of each category's order and --exclude-used FILE the questions any earlier run used (scripts/heldout5c.sh: the
+first 150 unused questions after position 150, which no run has looked at).
 """
 import argparse
 import dataclasses
@@ -136,7 +138,11 @@ def unfiltered(ws, side, args):
     for cat in args.cats:
         cands = sorted(q for q, s in side.items() if s["cat"] == cat and (cat, "R+") in ws.instances.get(q, {}))
         random.Random(args.seed).shuffle(cands)
-        cands = [q for q in cands if q not in excluded][:args.n]
+        rest = [q for q in cands if q not in excluded][args.offset:]
+        n_after = len(rest)
+        if args.used:                       # questions some earlier run touched (scripts/heldout_tools.py used)
+            rest = [q for q in rest if q not in args.used]
+        cands = rest[:args.n]
         for q in cands:
             if q not in done:
                 inst, row = ws.instances[q][(cat, "R+")], side[q]
@@ -146,7 +152,10 @@ def unfiltered(ws, side, args):
                            "accepted": True, "reason": "unfiltered"}
                 new.append(done[q])
             selected.append(done[q])
-        print(f"[select] {cat}: {len(cands)} unfiltered questions (seed {args.seed})", flush=True)
+        print(f"[select] {cat}: {len(cands)} unfiltered questions (seed {args.seed}"
+              + (f"; {n_after} candidates after position {args.offset} of its order" if args.offset else "")
+              + (f"; {n_after - len(rest)} of them touched by an earlier run, {len(rest)} left" if args.used else "")
+              + ")", flush=True)
     if new:
         write_jsonl(path, new, mode="a")
     return selected
@@ -332,7 +341,19 @@ def main():
     ap.add_argument("--only-qids", default=None,
                     help="JSON file with a qid list (e.g. heldout_verify.json): run these, in its order")
     ap.add_argument("--unfiltered", action="store_true", help="select without the filters of stage 1 (design check)")
+    ap.add_argument("--offset", type=int, default=0,
+                    help="with --unfiltered: skip the first OFFSET candidates of each category's seeded order and take "
+                         "the next --n (questions no earlier unfiltered run used; DESIGN 13.13)")
+    ap.add_argument("--exclude-used", default=None,
+                    help="with --unfiltered: JSON file {'qids': [...]} of questions earlier runs used; after --offset, "
+                         "these are skipped too (scripts/heldout_tools.py used)")
     args = ap.parse_args()
+    if (args.offset or args.exclude_used) and not args.unfiltered:
+        raise SystemExit("--offset and --exclude-used need --unfiltered")
+    args.used = set()
+    if args.exclude_used:
+        with open(args.exclude_used, encoding="utf-8") as f:
+            args.used = set(json.load(f)["qids"])
     args.cats = [c.strip() for c in args.cats.split(",") if c.strip()]
     args.conds = parse_conds(args.conds)
     bad = [c for cs in args.conds.values() for c in cs if c not in CONDITIONS]
