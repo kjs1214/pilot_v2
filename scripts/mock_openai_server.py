@@ -27,8 +27,10 @@ CB_RE = re.compile(r"Question: (.*)\nAnswer:\s*$", re.S)
 
 
 def build(data_dir):
+    """data_dir: one data directory, or several separated by commas (scripts/metaqa.sh: the test and the dev one)."""
     by_question, by_probe, by_fact = {}, {}, {}
-    for row in read_jsonl(os.path.join(data_dir, "instances.jsonl")):
+    rows = [r for d in data_dir.split(",") if d for r in read_jsonl(os.path.join(d, "instances.jsonl"))]
+    for row in rows:
         inst = Instance.from_dict(row)
         by_question.setdefault(inst.question, inst)       # the gold chain is the same for every variant
         for q in inst.probes or [inst.probe]:
@@ -39,6 +41,19 @@ def build(data_dir):
                 if n:
                     by_fact.setdefault((norm(strip_paren(n)), rel), value)
     return by_question, by_probe, by_fact
+
+
+def decorate(messages, out):
+    """2d and sa (DESIGN 13.15): the scripted policy writes the plan / the follow-up line those prompts ask for, so a
+    mock run exercises their counters (scripts/defence_report.py)."""
+    sys_text = messages[0]["content"]
+    first = not any(m["role"] == "assistant" for m in messages)
+    if "<plan>...</plan>" in sys_text and first and "<action>" in out:
+        return "<plan>1. the first fact 2. the second fact</plan>\n" + out
+    if 'starting with "Follow up:"' in sys_text and '"tool": "search"' in out:
+        q = re.search(r'"query": "([^"]*)"', out)
+        return f"Follow up: {q.group(1) if q else '?'}\n" + out
+    return out
 
 
 def main():
@@ -69,7 +84,8 @@ def main():
             q = next((m["content"][len("Question: "):] for m in messages
                       if m["role"] == "user" and m["content"].startswith("Question: ")), None)
             inst = by_question.get(q)
-            return oracle.chat(messages, meta={"inst": inst}) if inst else "<answer>unknown</answer>"
+            return decorate(messages, oracle.chat(messages, meta={"inst": inst})) if inst \
+                else "<answer>unknown</answer>"
         m = CB_RE.search(messages[-1]["content"]) if messages else None
         inst = by_probe.get(m.group(1)) if m else None
         return oracle.chat(messages, meta={"inst": inst, "condition": "probe"}) if inst else "unknown"

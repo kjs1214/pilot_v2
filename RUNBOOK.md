@@ -726,6 +726,95 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 
 같은 로그에 칸 사슬(`runs/heldout_chain.md`), 검색량(`heldout_search.md`), 깔때기(`heldout_funnel.md`) 표가 이어 찍힌다.
 
+판정 뒤 점검(기록만 읽음, GPU 없음): `python scripts/heldout_checks.py runs --out runs/heldout_checks.md`. 문항 유형별(compositional · inference) `5c − 2r`과 13.12 문항의 유형 비율로 다시 잰 값, 채점 모델 없이 정확 일치·같은 KB 엔티티만 센 `5c − 2r`, 조건별로 채점 모델만 맞다고 본 답의 비율. 판정은 바꾸지 않는다.
+
 설정: `HO_N`, `HO_MIN`, `HO_OFFSET`, `HO_FIRST`·`HO_REST`, `GATE_MODEL`(빈 값이면 관문 없음), `GATE_N`, `GATE_MIN`, `HO_BUDGET_MIN`,
 `OTHER_MODELS`, `DRY=1`(갈래별 3문항, 관문 6문항, 관문으로 멈추지 않음), `REPORT_ONLY=1`(보고서만 다시). CPU에서 흐름만 점검:
 `MOCK_LLM=1`에 작은 데이터(`TK_DATA`, `W18_DATA`, `DATA_DIR`)와 작은 `HO_N`·`HO_OFFSET`·`GATE_N`.
+
+### 두 번째 데이터셋, MetaQA 2홉에서 5c 대 2r: `scripts/metaqa.sh` (프롬프트 v5.15 그대로)
+
+KB, 코퍼스, 빈칸 만드는 방식이 모두 다른 데이터에서도 `5c − 2r`이 서는지 본다(DESIGN 13.14). 5c의 프롬프트와 코드는 2Wiki와 같다.
+
+- **데이터(Job이 받아서 만든다):** MetaQA KB와 2홉 질문은 HF 사본(리비전 고정), WikiMovies 영화 문서는 ParlAI 미러에서 받는다.
+  파일마다 SHA-256을 대조하고, `$WORK/metaqa`(= `/root/metaqa`)에 두어 다시 받지 않는다. `scripts/prepare_metaqa.py`가 KB
+  트리플마다 50% 확률로 지우고(seed 0, PullNet 방식), 거름을 거친 문항을 2Wiki와 같은 네 묶음으로 나눈다. 결과는
+  `data_metaqa/`(test)와 `data_metaqa_dev/`(dev, 관문용)이다. 문서는 100단어 안팎 문단 26,185개로 자르고 BM25로 찾는다(각 실행이
+  메모리에 만들고 데이터 폴더에 캐시한다. 검색 서버도 GPU 인덱스도 없다). E5가 드문 사람 이름을 못 찾아서다(1홉 근거 문단이 상위 3개에
+  드는 비율 E5 45%, BM25 95%; DESIGN 13.14 수정). `MQ_RETRIEVER=e5`면 E5 인덱스를 GPU로 만들고 포트 8101에 서버를 띄운다(보고만).
+- **문항:** 묶음마다 seed-7 순서의 앞 `MQ_N`(150)개. 네 모델이 같은 문항을 받는다(`runs/<모델>-w18/metaqa_test/metaqa_list.json`).
+- **관문:** phi-4의 `5c`를 dev 빈칸 문항(묶음마다 34개)에 돌린다. `kb_chain`을 부른 문항이 50% 미만이면 test는 돌리지 않는다.
+- **조건:** `MQ_FIRST`(2r, 5c). `MQ_REST=4ung`을 붙이면 정답 이름 조건도 같이 돈다(보고만 하고, 1~2시간 더 걸린다).
+- **판정(DESIGN 13.14, 13.13과 같은 규칙):** 네 모델 평균 `5c − 2r`이 빈칸에서 +3.0%p 이상이고 95% 구간이 0 위, KB 전체에서 0
+  이상. 가중치는 MetaQA 자신의 묶음 비율이다(NP 28.4, NA 24.6, NB 25.3, NN 21.7).
+- **시간:** 3~4시간, 크레딧 6~8. 한도 `MQ_BUDGET_MIN`(360분)이고, 남은 것은 같은 명령으로 이어 돈다.
+
+VESSL Job(설정은 앞과 같다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/metaqa.sh'
+```
+
+로그 끝의 `runs/metaqa_summary.md`부터 읽는다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| 1. Gate | phi-4가 dev에서 `5c`로 `kb_chain`을 부른 비율. `STOP`이면 그 뒤는 돌지 않았다 |
+| 2. Means | 네 모델 평균. 첫 두 줄이 판정에 쓰인다(`4ung`을 돌렸으면 그 줄도 나오지만 보고만 한다) |
+| 3. Per model | 모델별 값과 `kb_chain` 호출률. 관찰이다 |
+| 4. Accuracy | 모델 × 묶음 정답률(MetaQA 가중) |
+| 6. By what is asked | 경로의 둘째 관계(연도, 장르, 언어, 감독, 각본, 출연)별 빈칸 정답률. 관찰이다 |
+| Verdict | DESIGN 13.14의 판정. `Provisional`이 붙으면 같은 명령으로 마저 돌린다 |
+
+같은 로그에 깔때기(`runs/metaqa_funnel.md`), 검색량(`metaqa_search.md`), 칸 사슬(`metaqa_chain.md`) 표가 MetaQA 가중치로 이어 찍힌다.
+
+설정: `MQ_N`, `MQ_FIRST`·`MQ_REST`, `MQ_RETRIEVER`(bm25 | e5), `GATE_MODEL`(빈 값이면 관문 없음), `GATE_N`, `GATE_MIN`, `MQ_BUDGET_MIN`, `MQ_ROOT`, `MQ_DATA`,
+`OTHER_MODELS`, `DRY=1`(묶음마다 3문항, 관문 6문항, 관문으로 멈추지 않음), `REPORT_ONLY=1`(보고서만 다시). CPU에서 흐름만 점검:
+`MOCK_LLM=1`(가짜 모델을 쓰고, `MQ_RETRIEVER=e5`면 E5 대신 해시 인덱스를 쓴다. 숫자는 결과가 아니다).
+
+### 방어 실험, 5c의 무엇이 차이를 만드나: `scripts/defence.sh` (프롬프트 v5.16)
+
+논문을 '문제 제시 → 해결'로 쓸 때 나올 반론을 미리 막는다(DESIGN 13.15). 5c는 바꾸지 않는다. v5.16에서 기존 조건의 시스템
+프롬프트와 도구 목록은 v5.15와 바이트 단위로 같고, 다섯 조건만 새로 생겼다. 각 조건은 하나만 바꾼다.
+
+| 조건 | 바꾼 것 | 막는 반론 |
+|---|---|---|
+| `5cg` | 5c에서 주어 확인을 끔(지시문 그대로, 짐작한 이름도 칸의 주어가 됨) | "짐작을 막아서가 아니라 변수로 미리 계획해서 올랐다"(ReWOO, LLMCompiler) |
+| `5ck` | 5c에서 KB 단계를 끔(모든 칸을 문단에서 찾음, 해당 문장 둘만 바뀜) | "KB 조회가 아니라 칸마다 검색해서 올랐다" |
+| `5cv` | 5c에 채운 값의 확인(인용 문단에 두 이름 + 판정 모델)을 켬 | "5c는 TGComplete에서 확인만 뺀 것이다" |
+| `2d` | 2r + 첫 메시지에서 도구 호출 전에 하위 질문을 `<plan>`에 적기(안 적고 행동하면 한 번만 알림) | "질문을 먼저 나누기만 해도 된다"(Self-Ask, DoM) |
+| `sa` | Self-Ask식(KB 없이 후속 질문마다 검색) | 위와 같음, 공개 방식 쪽 |
+
+- **A, 2Wiki:** 13.13의 새 문항 571개(목록 고정)에 `DF_A_CONDS`(2d, sa, 5cg, 5ck, 5cv). `scripts/heldout5c.sh`를 그대로 부르고,
+  2r·5c·4un·4ung·5cn은 기록이 있어 건너뛴다(다시 돌지 않는다).
+- **B, MetaQA:** 13.14의 test 600문항에 2r·5c(13.14의 판정) 뒤로 `DF_B_REST`(4ung, 2d, sa). `scripts/metaqa.sh`를 그대로 부른다.
+  처음이면 데이터를 받아 만들고 관문을 돈다(관문이 멈추면 B는 거기서 끝난다).
+- **0단계:** 아무것도 띄우기 전에 `scripts/check_defence.py`가 장난감 KB에서 다섯 조건이 바꾼 하나만 바꾸는지 점검한다(몇 초).
+  `FAIL`이 하나라도 있으면 잡은 거기서 멈춘다.
+- **0b단계:** MetaQA 입력을 받고(체크섬 대조) 데이터와 문항 목록까지 만든다(`MQ_PREP_ONLY=1`, GPU 없이 1~2분). B가 7시간 뒤에
+  다운로드나 데이터 문제로 멈추는 일을 막으려는 것이다. 실패하면 경고를 찍고 A는 그대로 돈다. **Job을 건 뒤 5분쯤에 로그의
+  `[defence] preflight` 아래 두 줄이 모두 `OK`인지 한 번 확인한다.**
+- **시간:** A 약 7시간, B 약 7~8시간, 합쳐 14~16시간, 크레딧 26~30. 파트마다 한도(`DF_A_BUDGET_MIN`, `DF_B_BUDGET_MIN`, 600분)가
+  있어 채점과 보고서는 항상 돈다(둘 다 한도를 다 써도 20시간 남짓). 끊기면 같은 명령으로 이어 간다. 기록을 쓰는 도중에 끊겨 잘린
+  마지막 줄은 다음 실행이 버리고 그 문항만 다시 돌린다(로그에 `[warn]`).
+
+VESSL Job(설정은 앞과 같다):
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/defence.sh'
+```
+
+로그 끝의 `runs/defence_summary.md`부터 읽는다. 13.13·13.14의 보고서(`heldout_summary.md`, `metaqa_summary.md`)도 각 파트가 다시 쓴다.
+
+| 볼 것 | 읽는 법 |
+|---|---|
+| 1. 2Wiki 표 | 비교마다 네 모델 평균(빈칸, KB 전체)과 오른쪽 칸의 읽는 법(DESIGN 13.15). `(context)` 줄은 맥락이다 |
+| Mechanism | `5cg free`: 5c라면 막혔을 주어로 칸을 돌린 문항 비율. 5% 미만이면 주어 확인이 작동할 일이 드물었다는 뜻이다. `5cv dropped`: 읽은 값 중 확인에서 떨어진 비율. `2d plan`: 행동 전에 계획을 적은 문항 비율 |
+| 2. MetaQA 표 | 첫 줄 `4ung − 2r`이 "문제가 MetaQA에서도 재현되나"다 |
+| Readings | 13.15의 읽는 법을 그대로 적용한 문장. 13.13·13.14의 판정은 바꾸지 않는다 |
+
+설정: `DF_PARTS`(AB | A | B), `DF_A_CONDS`, `DF_B_REST`, `DF_A_BUDGET_MIN`, `DF_B_BUDGET_MIN`, 그리고 두 스크립트의 설정(`OTHER_MODELS`,
+`GATE_MODEL`, `MQ_DATA` 등)이 그대로 넘어간다. `REPORT_ONLY=1`(보고서만 다시), `MOCK_LLM=1`(CPU 흐름 점검, 숫자는 결과가 아니다).
+`DRY=1`(두 파트 모두 묶음당 3문항)은 서버에서 쓸 때 주의한다: 13.13 기록이 있는 폴더에서 돌리면 `heldout_list.json`과
+`heldout_summary.md`가 12문항짜리로 잠시 바뀐다. 기록(에피소드)은 그대로이고, 그 뒤 `DRY` 없이 돌리면 571문항 목록과 보고서가
+같은 내용으로 다시 써진다. 그래서 `DRY=1`을 돌렸으면 반드시 본 실행까지 이어서 돌린다.

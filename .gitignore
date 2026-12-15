@@ -7,3 +7,5 @@ __pycache__/
 data_wiki18/
 data_wiki18_trainkb/
 baselines_src/
+data_metaqa/
+data_metaqa_dev/

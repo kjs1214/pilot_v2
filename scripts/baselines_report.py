@@ -37,6 +37,9 @@ NAMES = {"2r": "2r (search + go back to the KB)", "4p": "4p (named search, passa
          "5sn": "5sn (slot chain with variables; unknown if a slot stays unbound)",
          "5c": "5c (slot chain, kb_chain the only tool; may guess if a slot stays unbound)",
          "5cn": "5cn (slot chain, kb_chain the only tool; unknown if a slot stays unbound)",
+         "2d": "2d (2r + the sub-questions written first)", "sa": "sa (Self-Ask style: search only, no KB)",
+         "5cg": "5cg (5c without the subject check)", "5ck": "5ck (5c without the KB: every slot from passages)",
+         "5cv": "5cv (5c + the check of every fill)",
          "B:sr1": "Search-R1 loop, this model", "B:sr1ckpt": "Search-R1 checkpoint (7B, RL)",
          "B:migres": "MIGRES (entailment filter off)", "B:migres+nli": "MIGRES with its entailment filter (14B only)",
          "B:migres+kb": "MIGRES + KB facts", "B:gog": "GoG", "B:dom": "DoM (hybrid)"}

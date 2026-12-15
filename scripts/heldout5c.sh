@@ -103,7 +103,7 @@ heldout_sample () {   # model: its held-out questions (no model call); every mod
       --model "$1" --n "$HO_N" --seed "$UNF_SEED" --cats NP,NA,NB,NN --judge-candidates "$JUDGE_CANDIDATES" \
       --unfiltered --offset "$HO_OFFSET" --exclude-used "$USED" --heldout-out "$RUNS_DIR/$t/$HO_SUB/$LIST" \
       --plan-only --min-heldout "$HO_MIN" 2>&1 \
-    | grep --line-buffered -E "^\[(select|heldout|error)\]|Traceback|Error"
+    | grep --line-buffered -E "^\[(select|heldout|error|warn)\]|Traceback|Error"
   rc=${PIPESTATUS[0]}
   [ "$rc" = 0 ] || return "$rc"
   for m2 in "${TAGS[@]}"; do     # every question these runs used is in their selections (baselines: episodes)
@@ -121,7 +121,7 @@ gate_run () {   # model: 5c on the first GATE_N gap questions per category of th
       --model "$1" --base-url "http://localhost:$PORT/v1" --n "$GATE_N" --seed "$UNF_SEED" --cats NA,NB,NN \
       --workers "$WORKERS" --save-messages --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" --free-writes \
       --unfiltered --conds "NA:5c;NB:5c;NN:5c" --deadline "$DEADLINE" ${think[@]+"${think[@]}"} 2>&1 \
-    | grep --line-buffered -E "^\[(select|heldout|episodes|error)\]|Traceback|Error"
+    | grep --line-buffered -E "^\[(select|heldout|episodes|error|warn)\]|Traceback|Error"
   return "${PIPESTATUS[0]}"
 }
 
@@ -148,7 +148,7 @@ heldout_run () {   # model conditions
       --workers "$WORKERS" --save-messages --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" --free-writes \
       --unfiltered --offset "$HO_OFFSET" --exclude-used "$USED" --only-qids "$RUNS_DIR/$t/$HO_SUB/$LIST" \
       --conds "$(conds_all "$c")" --deadline "$DEADLINE" ${think[@]+"${think[@]}"} 2>&1 \
-    | grep --line-buffered -E "^\[(select|heldout|episodes|error)\]|Traceback|Error"
+    | grep --line-buffered -E "^\[(select|heldout|episodes|error|warn)\]|Traceback|Error"
   return "${PIPESTATUS[0]}"
 }
 

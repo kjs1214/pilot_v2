@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.15"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); v5.14: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11); this version: adds 5c 5cn, the chain with kb_chain as the only tool (others unchanged; DESIGN 13.13)
+PROMPT_VERSION = "v5.16"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); v5.14: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11); v5.15: adds 5c 5cn, the chain with kb_chain as the only tool (others unchanged; DESIGN 13.13); this version: adds 2d sa 5cg 5ck 5cv, what in 5c makes the difference (others unchanged, 5c included; DESIGN 13.15)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -424,7 +424,7 @@ def hint_text(inst) -> str:
 def system_prompt(condition: str, schema: list[str], inst=None) -> str:
     if CONDITIONS[condition].get("kb") in ("none", "empty"):
         return open_prompt(condition, schema)
-    tool_lines = "\n".join("- " + TOOL_DOCS[t] for t in tools_for(condition))
+    tool_lines = "\n".join("- " + tool_doc(condition, t) for t in tools_for(condition))
     parts = [
         "You answer questions with a knowledge base (KB) of (subject, relation, object) triples.",
         "KB relations: " + ", ".join(schema),
@@ -586,3 +586,70 @@ def open_prompt(condition: str, schema: list[str]) -> str:
         fmt = fmt.replace("The answer must", "Triples are written as subject | relation | object. The answer must")
     parts.append(fmt)
     return "\n\n".join(parts)
+
+
+# ===================================================================== what in 5c makes the difference (v5.16)
+# DESIGN 13.15, run on the questions 13.13 used (2Wiki) and on MetaQA (13.14). Each condition changes one thing.
+#   2d : 2r, and in the first message, before its tool call, the question is written as numbered sub-questions, one
+#        fact each, in <plan>...</plan>; tools, rules and budget as 2r otherwise. An agent that acts or answers
+#        without a plan is told once to write it (PLAN_NUDGE; not a tool call, not a format error), so that 2d is
+#        not 2r under another name; the record says whether it was told (plan_nudged) and how many items the plan
+#        had (plan_items, 0: none before the first tool call). 5c - 2d is what the KB slots, the run's filling
+#        and the subject check add to writing the steps down first (decomposition before acting: Self-Ask, DoM).
+#   sa : Self-Ask (Press et al., 2023) in this harness: no KB, search and read as in s0; follow-up questions, each
+#        looked up with search and answered from the passages ("Intermediate answer"), then the answer. Same budget.
+#   5cg: 5c without the subject check: kb_chain takes any name as a slot's subject, a guessed one too. The prompt is
+#        5c's. A plan written up front with variables and nothing checking what stands in a slot is how ReWOO
+#        (Xu et al., 2023) and LLMCompiler (Kim et al., ICML 2024) plan. 5c - 5cg is what refusing a guess adds.
+#   5ck: 5c without the KB: kb_chain looks every slot up in the passages (step 2 of kb_fill, "the KB has it after
+#        all", is skipped). The sentence of the rules and of the tool description that say the KB is checked first
+#        are replaced; nothing else changes. 5c - 5ck is what the KB's answers add.
+#   5cv: 5c with step 5 of kb_fill on (both names in the cited passage, the judge says it states the triple), as in
+#        condition 4. The prompt is 5c's. A fill is admitted only when a passage is judged to state it, as
+#        TGComplete (Kang et al., 2026) admits completed edges. 5cv - 5c is what checking every fill adds.
+CONDITIONS.update({
+    "2d": dict(CONDITIONS["2r"], plan=True),
+    "sa": dict(kb="none", search=True, add=None, notes=False, gap=False, hint=False, full_kb=False),
+    "5cg": dict(CONDITIONS["5c"], chain_free=True),
+    "5ck": dict(CONDITIONS["5c"], fill_nokb=True),
+    "5cv": dict(CONDITIONS["5c"], verify=True),
+})
+DECOMPOSE = (" In your first message, before its tool call, break the question into sub-questions that each ask for "
+             "one fact and write them in order as a numbered list inside <plan>...</plan>, for example <plan>1. Which "
+             "company makes Product X? 2. In which city is #1 based?</plan> (#1 stands for the answer to "
+             "sub-question 1). Then answer the sub-questions in order with the tools, and answer the question from "
+             "their answers.")
+# 2d: said once when the agent acts or answers before it has written a plan (kbgap/agent.py, run); not a format error
+PLAN_NUDGE = ("Write the sub-questions as a numbered list inside <plan>...</plan> first, then your tool call, in the "
+              "same message.")
+RULES["2d"] = RULES["2r"] + DECOMPOSE
+_CHAIN_KB_SENTENCE = ("kb_chain looks every slot up in the KB itself and searches the passages only when the KB "
+                      "lacks it, so call it even if you think the KB does not have the entity.")
+_CHAIN_TEXT_SENTENCE = "kb_chain looks every slot up in Wikipedia passages, so call it for every slot you need."
+assert RULES["5c"].count(_CHAIN_KB_SENTENCE) == 1
+RULES["5cg"] = RULES["5c"]
+RULES["5ck"] = RULES["5c"].replace(_CHAIN_KB_SENTENCE, _CHAIN_TEXT_SENTENCE)
+RULES["5cv"] = RULES["5c"]
+_CHAIN_DOC_KB = ("Each slot is answered from the KB, or looked up in Wikipedia passages and added to the KB when "
+                 "the KB lacks it, and its variable is bound to the value found.")
+assert TOOL_DOCS["kb_chain"].count(_CHAIN_DOC_KB) == 1
+CHAIN_DOC_TEXT = TOOL_DOCS["kb_chain"].replace(
+    _CHAIN_DOC_KB, "Each slot is looked up in Wikipedia passages and added to the KB, and its variable is bound "
+                   "to the value found.")
+OPEN_INTRO["sa"] = "You answer questions by searching a corpus of Wikipedia passages."
+OPEN_RULES["sa"] = ("Answer by asking yourself follow-up questions. Write each follow-up question on its own line, "
+                    "starting with \"Follow up:\", and look it up with search, using the follow-up question as the "
+                    "query. When the passages answer it, write a line starting with \"Intermediate answer:\" and ask "
+                    "the next follow-up question; a follow-up question may use the earlier intermediate answers. If a "
+                    "search does not answer a follow-up question, try different words or read a passage in full. When "
+                    "the intermediate answers are enough, write a line starting with \"So the final answer is:\" and "
+                    "give the answer; answer \"unknown\" only after you have tried.")
+assert "<" not in OPEN_RULES["sa"]          # nothing in the rules that could be taken for a tag
+DEFENCE = ["2d", "sa", "5cg", "5ck", "5cv"]
+
+
+def tool_doc(condition: str, tool: str) -> str:
+    """The description of a tool in the system prompt: TOOL_DOCS, except kb_chain under 5ck (no KB step)."""
+    if tool == "kb_chain" and CONDITIONS[condition].get("fill_nokb"):
+        return CHAIN_DOC_TEXT
+    return TOOL_DOCS[tool]

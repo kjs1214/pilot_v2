@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -12,14 +13,55 @@ from .variants import Instance
 
 
 def read_jsonl(path: str) -> list[dict]:
+    """Records of a JSONL file. A last line that a stopped job left cut off (not a whole record) is skipped with a
+    warning, so that the same command can continue; a bad line anywhere else still raises."""
     if not os.path.exists(path):
         return []
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+    out, bad = [], None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            if bad is not None:
+                raise bad
+            try:
+                out.append(json.loads(line))
+            except ValueError as e:
+                bad = e
+    if bad is not None:
+        print(f"[warn] {path}: its last line is cut off (a job was stopped while writing it); skipped",
+              file=sys.stderr, flush=True)
+    return out
+
+
+def repair_tail(path: str) -> None:
+    """Before appending: drop a last line without its newline (a record a stopped job did not finish writing), so
+    that the next record does not end up on the same line."""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return
+    with open(path, "rb+") as f:
+        f.seek(-1, os.SEEK_END)
+        if f.read(1) == b"\n":
+            return
+        size = pos = f.tell()
+        cut = 0
+        while pos > 0:
+            start = max(0, pos - (1 << 16))
+            f.seek(start)
+            i = f.read(pos - start).rfind(b"\n")
+            if i >= 0:
+                cut = start + i + 1
+                break
+            pos = start
+        f.truncate(cut)
+    print(f"[warn] {path}: dropped a last line cut off by a stopped job ({size - cut} bytes); it is run again",
+          file=sys.stderr, flush=True)
 
 
 def write_jsonl(path: str, rows, mode: str = "w"):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if mode == "a":
+        repair_tail(path)
     with open(path, mode, encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")

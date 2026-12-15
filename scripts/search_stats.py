@@ -135,7 +135,10 @@ def main():
     ap.add_argument("--conds", default="2r,4un,4ung,5s,5sn")
     ap.add_argument("--examples", type=int, default=0, help="per model and condition: N fills on facts the KB has that it missed")
     ap.add_argument("--out", default="")
+    ap.add_argument("--weights", default="", help="NP,NA,NB,NN weights of the whole-KB columns (default: 2Wiki's)")
     a = ap.parse_args()
+    if a.weights:                                  # another dataset (scripts/metaqa.sh): its own category shares
+        WEIGHT.update(zip(("NP", "NA", "NB", "NN"), (float(x) for x in a.weights.split(","))))
     conds = a.conds.split(",")
 
     t1 = ["| model | cond | n | searches / q: NP · NA · NB · NN · whole KB | any search, %: NP · whole KB "

@@ -144,7 +144,10 @@ def main():
     ap.add_argument("--conds", default="4u,4un,4ug")
     ap.add_argument("--out", default="")
     ap.add_argument("--examples", type=int, default=0, help="print up to N not-named examples per condition, category and kind")
+    ap.add_argument("--weights", default="", help="NA,NB,NN weights of the 'gaps (weighted)' rows (default: 2Wiki's)")
     a = ap.parse_args()
+    if a.weights:                                  # another dataset (scripts/metaqa.sh): its own category shares
+        WEIGHT.update(zip(("NA", "NB", "NN"), (float(x) for x in a.weights.split(","))))
     conds = a.conds.split(",")
     L = [f"# Where filling breaks ({a.sub})", "",
          "Funnel: % of gap questions that pass each stage (each stage of those that passed the one before). "

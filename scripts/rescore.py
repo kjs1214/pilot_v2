@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from kbgap.judge import same_answer  # noqa: E402
-from kbgap.pipeline import read_jsonl  # noqa: E402
+from kbgap.pipeline import read_jsonl, repair_tail  # noqa: E402
 
 
 def main():
@@ -65,6 +65,7 @@ def main():
                 if stats["n"] % 2000 == 0:
                     print(f"[rescore] {d}: {stats['n']}/{len(todo)} ({time.time() - t0:.0f}s)", flush=True)
 
+        repair_tail(out_path)            # a line cut off by a stopped job is dropped and scored again
         with open(out_path, "a", encoding="utf-8") as f, ThreadPoolExecutor(a.workers) as pool:
             list(pool.map(lambda e: score(e, f), todo))
         print(f"[rescore] {d}: {len(todo)} new episodes, {stats['judged']} judged "

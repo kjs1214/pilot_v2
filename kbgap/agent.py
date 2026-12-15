@@ -15,7 +15,7 @@ from collections import Counter
 from .errors import ContextOverflow
 from .kb import EmptyView, KnowledgeBase, fmt
 from .judge import entails, judge_messages, same_relation, supports
-from .prompts import (CONDITIONS, NOTES, PROMPT_VERSION, answer_prompt, augment_prompt, fill_messages,
+from .prompts import (CONDITIONS, NOTES, PLAN_NUDGE, PROMPT_VERSION, answer_prompt, augment_prompt, fill_messages,
                       missing_chain_facts, system_prompt, tools_for)
 from .retriever import BM25Search, doc_string
 from .text import (contains_match, exact_match, f1_score, is_unknown, norm,
@@ -148,6 +148,31 @@ def first_arg(args: dict, *keys):
 
 
 _NONE_WORDS = {"none", "no", "n/a", "not stated", "not found", "unknown", "no passage", "null"}
+
+
+_PLAN = re.compile(r"<plan>(.*?)</plan>", re.S | re.I)
+_PLAN_ITEM = re.compile(r"(?:^|\s)\d+[.)]\s")
+_FOLLOW_UP = re.compile(r"^\s*follow[ -]?up\s*:", re.I | re.M)
+
+
+def plan_items(messages) -> int:
+    """2d (DESIGN 13.15): numbered items of the <plan> the agent wrote before its first tool call ran (the message
+    of that call included); 0 when it acted without one. Every condition gets the count (0 where nothing asks for
+    a plan)."""
+    for m in messages:
+        text = m.get("content") or ""
+        if m.get("role") == "user" and text.startswith("Observation:"):
+            return 0                               # a tool call ran before any plan
+        if m.get("role") == "assistant":
+            hit = _PLAN.search(THINK_RE.sub("", text))
+            if hit:
+                return len(_PLAN_ITEM.findall(" " + hit.group(1))) or 1
+    return 0
+
+
+def followups(messages) -> int:
+    """sa (DESIGN 13.15): lines "Follow up: ..." over the agent's messages."""
+    return sum(len(_FOLLOW_UP.findall(m.get("content") or "")) for m in messages if m.get("role") == "assistant")
 
 
 def parse_found(text: str):
@@ -370,6 +395,9 @@ class Episode:
         self.grounded_seen: list[str] = []   # 5s, 5sn: kb_lookup results for entities of the question / bound values
         # 5c, 5cn: a name the question gives only in parentheses also counts as named in the question
         self.chain_paren = bool(c.get("chain_paren"))
+        # 5cg: kb_chain takes any subject (no check); 5ck: kb_fill never answers from the KB (DESIGN 13.15)
+        self.chain_free = bool(c.get("chain_free"))
+        self.fill_nokb = bool(c.get("fill_nokb"))
         self.fill_state: dict = {}       # (subject, relation) -> searches used and passages retrieved so far
         self.n_fill_search = 0           # searches made by kb_fill / find
         self.n_fill_llm = 0              # model calls of step 4 (reading the passages of one search)
@@ -667,7 +695,7 @@ class Episode:
             return rec, (f"Error: {tool} takes the subject and the relation of the missing fact: "
                          '{"subject": "...", "relation": "..."}.'), s, said, None, None
         r = rec["relation"] = self._schema_relation(said)
-        have = self._kb_has(s, r)
+        have = None if self.fill_nokb else self._kb_has(s, r)     # 5ck: no KB step
         if have:                               # step 2: the KB has it after all, nothing is searched
             rec.update(result="exists", object=have[0][2])
             return rec, "Already in the KB:\n" + "\n".join(fmt(t) for t in have), s, r, None, None
@@ -828,6 +856,9 @@ class Episode:
             elif (self._plain(subj) in bound_values or self._named_in_question(subj)
                   or (self._plain(subj) and f" {self._plain(subj)} " in seen)):
                 name = subj
+            elif self.chain_free:              # 5cg: the subject 5c would refuse is taken as written
+                name = subj
+                log["free_subject"] = True
             else:
                 log["status"] = "refused_subject"
                 if "kb_lookup" in self.tools:
@@ -912,6 +943,8 @@ class Episode:
         prediction, finish = "unknown", "budget"
         n_tool = self._prefill(messages)          # 0 unless the condition fixes the first moves (0f, 0h, 2f, 0p, ...)
         n_act = n_tool                            # tool calls in the transcript so far (free writes included)
+        need_plan, plan_seen = bool(CONDITIONS[self.cond].get("plan")), False        # 2d (DESIGN 13.15)
+        self.plan_nudged = False
         while True:
             try:
                 out = self.llm.chat(messages, meta=self.meta)
@@ -924,6 +957,13 @@ class Episode:
             kind, payload, miss, was_lenient = parse_turn(out)
             missing_stmts += miss
             lenient += int(was_lenient)
+            if need_plan and not plan_seen:           # 2d: no tool call and no answer before the plan (told once)
+                if _PLAN.search(THINK_RE.sub("", out or "")):
+                    plan_seen = True
+                elif kind != "none" and not self.plan_nudged and n_act == 0:
+                    self.plan_nudged = True
+                    messages.append({"role": "user", "content": PLAN_NUDGE})
+                    continue
             if kind == "answer":
                 prediction, finish = payload, "answer"
                 break
@@ -979,6 +1019,7 @@ class Episode:
             obs = self._with_note(name, obs, n_act)
             n_act += 1
             messages.append({"role": "user", "content": "Observation:\n" + obs})
+        self.plan_items, self.followups = plan_items(messages), followups(messages)
         return self.record(prediction, finish, n_tool, fmt_errors, missing_stmts,
                            messages if save_messages else None, gap_events, lenient)
 
@@ -1076,6 +1117,8 @@ class Episode:
             "n_turns": self.n_turns or None, "fills": self.fills, "fill_searches": self.n_fill_search,
             "fill_llm_calls": self.n_fill_llm, "fill_passages": self.n_fill_passages,
             "chain": self.chain_log, "bindings": self.bindings,
+            "plan_items": getattr(self, "plan_items", None), "followups": getattr(self, "followups", None),
+            "plan_nudged": getattr(self, "plan_nudged", None),
             "chars_in": self.chars_in or None,
             "messages": messages,
         }
