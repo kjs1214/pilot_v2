@@ -398,6 +398,7 @@ class Episode:
         # 5cg: kb_chain takes any subject (no check); 5ck: kb_fill never answers from the KB (DESIGN 13.15)
         self.chain_free = bool(c.get("chain_free"))
         self.fill_nokb = bool(c.get("fill_nokb"))
+        self.generic = bool(c.get("generic"))       # 5cx: nothing written for one dataset's relations
         self.fill_state: dict = {}       # (subject, relation) -> searches used and passages retrieved so far
         self.n_fill_search = 0           # searches made by kb_fill / find
         self.n_fill_llm = 0              # model calls of step 4 (reading the passages of one search)
@@ -656,6 +657,8 @@ class Episode:
         for g in schema:
             if _key(g) == a:
                 return g
+        if self.generic:                       # 5cx: the name only, no paraphrase table
+            return r
         for g in schema:
             if a in {_key(x) for x in REL_SYNONYMS.get(norm(g), ())}:
                 return g
@@ -666,11 +669,11 @@ class Episode:
         return [t for n in names for t in self.view.visible(n) if _key(t[1]) == _key(r)]
 
     @staticmethod
-    def _fill_queries(s: str, r: str) -> list[str]:
+    def _fill_queries(s: str, r: str, generic: bool = False) -> list[str]:
         """The searches for one named fact, in order: the plain "subject relation" (the query of
         naive_rank), the fact as a question, the subject alone. Built from the name of the gap only."""
         out: list[str] = []
-        for q in (f"{s} {r}", probe_question(s, r), s):
+        for q in ((f"{s} {r}", s) if generic else (f"{s} {r}", probe_question(s, r), s)):   # 5cx: no question sentence
             if q and norm(q) not in {norm(x) for x in out}:
                 out.append(q)
         return out[:FILL_TRIES]
@@ -700,7 +703,7 @@ class Episode:
             rec.update(result="exists", object=have[0][2])
             return rec, "Already in the KB:\n" + "\n".join(fmt(t) for t in have), s, r, None, None
         st = self.fill_state.setdefault((norm(s), _key(r)), {"tries": 0, "seen": set()})
-        return rec, None, s, r, st, self._fill_queries(s, r)
+        return rec, None, s, r, st, self._fill_queries(s, r, self.generic)
 
     def kb_fill(self, args: dict) -> str:
         """Find one named fact in the passages and add it to the KB (see kbgap/prompts.py, conditions 4 / 4u).
@@ -735,7 +738,7 @@ class Episode:
                 passages.append((h["id"], text))
             self.n_fill_passages += len(passages)
             self.n_fill_llm += 1
-            msgs = fill_messages(s, r, passages)
+            msgs = fill_messages(s, r, passages, self.generic)
             self._count(msgs)
             try:                                                           # step 4
                 out = self.llm.chat(msgs, meta=dict(self.meta or {}, condition="fill", fact=(s, r)))

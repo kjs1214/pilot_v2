@@ -818,3 +818,16 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 `DRY=1`(두 파트 모두 묶음당 3문항)은 서버에서 쓸 때 주의한다: 13.13 기록이 있는 폴더에서 돌리면 `heldout_list.json`과
 `heldout_summary.md`가 12문항짜리로 잠시 바뀐다. 기록(에피소드)은 그대로이고, 그 뒤 `DRY` 없이 돌리면 571문항 목록과 보고서가
 같은 내용으로 다시 써진다. 그래서 `DRY=1`을 돌렸으면 반드시 본 실행까지 이어서 돌린다.
+
+### 전용 부품을 뺀 5c: `scripts/generic.sh` (프롬프트 v5.17, 조건 `5cx`)
+
+5c의 채움에는 2Wiki 관계에 맞춰 쓴 것이 셋 있다: 관계 바꿔쓰기 표, 관계별 검색 질문 문장, "the <관계> of <주어>" 꼴의 읽기 질문. `5cx`는 지시문과 도구는 5c 그대로 두고 이 셋만 뺀다(관계는 이름으로만 맞추고, 검색은 "주어 관계"와 주어만, 읽기 질문은 "fact wanted의 ? 자리 값"). 기존 조건의 지시문은 v5.16과 같다.
+
+- A: 2Wiki 새 문항 571개에 `5cx`만 새로 돈다(2r·5c 기록은 건너뜀).
+- B: MetaQA **dev** 문항(묶음당 150)에 2r·5c·5cx. 기록은 `runs/<모델>-w18/metaqa_dev/`. test 기록과 `metaqa_summary.md`(13.14)는 건드리지 않는다.
+- 보고서 `runs/generic_summary.md`(마지막 절이 13.17의 읽기), `generic_chain.md`, `metaqa_dev_funnel.md`.
+- 약 3시간, 크레딧 5~6. 끊기면 같은 명령으로 이어 간다. 서버에서 `DRY=1`은 쓰지 않는다.
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/generic.sh'
+```

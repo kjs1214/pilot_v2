@@ -221,6 +221,7 @@ bash scripts/baselines.sh    # 공개 방법(Search-R1·MIGRES·GoG·DoM, 원본
 bash scripts/heldout5c.sh    # 5c·5cn을 새 무필터 문항에서: phi-4 관문, 네 모델 × 2r 5c 4un 4ung 5cn → heldout_summary.md
 bash scripts/metaqa.sh       # 두 번째 데이터셋 MetaQA 2홉에서 5c 대 2r: 데이터·인덱스를 만들고, phi-4 관문, 네 모델 → metaqa_summary.md
 bash scripts/defence.sh      # 방어 실험(13.15): 2Wiki 새 문항 571개에 2d sa 5cg 5ck 5cv, MetaQA에 2r 5c 4ung 2d sa → defence_summary.md
+bash scripts/generic.sh      # 전용 부품 뺀 5c(13.17, 5cx): 2Wiki 새 문항 571개에 5cx, MetaQA dev에 2r 5c 5cx → generic_summary.md
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다. 기록을 쓰는 도중에 Job이 끊겨 마지막 줄이 잘렸으면, 다음 실행이 그 줄을 버리고 그 문항을 다시 돌린다(로그에 `[warn]`으로 찍힌다).

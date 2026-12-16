@@ -108,7 +108,7 @@ def main():
         if not ok:
             fails.append(what)
 
-    check(all(c in CONDITIONS for c in ("2d", "sa", "5cg", "5ck", "5cv")), "the five conditions exist")
+    check(all(c in CONDITIONS for c in ("2d", "sa", "5cg", "5ck", "5cv", "5cx")), "the conditions exist")
 
     # 5c / 5cg: the guessed subject
     _, r, _ = run("5c", [act("kb_chain", slots=GUESS), "<answer>Canada</answer>"])
@@ -140,6 +140,45 @@ def main():
     check(r["bindings"].get("?b") == "Canada" and r["judge_calls"] > 0, "5cv: a fill the judge accepts binds")
     _, r, llm = run("5c", [act("kb_chain", slots=CHAIN), "<answer>Canada</answer>"], judge="no")
     check(llm.judge_calls == 0, "5c never asks the judge")
+
+    # 5cx (DESIGN 13.17): nothing written for one dataset's relations
+    check(CONDITIONS["5cx"] == dict(CONDITIONS["5c"], generic=True) and RULES["5cx"] == RULES["5c"]
+          and system_prompt("5cx", ["director"], None) == system_prompt("5c", ["director"], None)
+          and tools_for("5cx") == tools_for("5c"), "5cx has 5c's prompt and tools")
+    asks = []
+
+    class Spy(Script):
+        def chat(self, messages, meta=None):
+            if messages[0]["content"] == FILL_SYSTEM:
+                asks.append(messages[-1]["content"])
+            return super().chat(messages, meta)
+
+    def run_spy(cond, slots):
+        kb, search, inst = world()
+        del asks[:]
+        return Episode(Spy([act("kb_chain", slots=slots), "<answer>Canada</answer>"]), kb, search, inst, cond,
+                       max_tool_calls=10, topk=3, free_writes=True).run(save_messages=True)
+
+    r = run_spy("5c", CHAIN)
+    q5c = [t["query"] for f in r["fills"] for t in f["tries"]]
+    check(asks and "Which passage gives the director of Film X?" in asks[0], "5c asks the reader for 'the director of Film X'")
+    r = run_spy("5cx", CHAIN)
+    qx = [t["query"] for f in r["fills"] for t in f["tries"]]
+    check(asks and "the value that stands for ? in the fact wanted" in asks[0] and "director of Film X?" not in asks[0]
+          and "Fact wanted: Film X | director | ?" in asks[0], "5cx asks the reader for the ? of the fact wanted")
+    check([s["status"] for s in r["chain"]] == ["added", "exists"] and r["bindings"].get("?b") == "Canada",
+          "5cx: the missing slot from a passage, the other from the KB")
+    check(q5c[:1] == qx[:1] == ["Film X director"], "5c and 5cx search 'subject relation' first")
+    SYN = [["Film X", "director", "?a"], ["?a", "nationality", "?b"]]     # 'nationality': a paraphrase the table knows
+    r = run_spy("5c", SYN)
+    check([s["status"] for s in r["chain"]] == ["added", "exists"], "5c reads 'nationality' as the KB's relation (table)")
+    r = run_spy("5cx", SYN)
+    f2 = [f for f in r["fills"] if f["relation_said"] == "nationality"]
+    check(f2 and f2[0]["relation"] == "nationality" and f2[0]["result"] != "exists",
+          "5cx does not: a relation matches the KB's by its name only")
+    qs = [t["query"] for t in f2[0]["tries"]] if f2 else []
+    check(qs and all("What is the" not in q and "Who " not in q for q in qs) and len(qs) <= 2,
+          "5cx: no question sentence among the searches, two at most")
 
     # 2d: the plan
     plan = ("<plan>1. Who directed Film X? 2. What is the nationality of #1?</plan>\n"

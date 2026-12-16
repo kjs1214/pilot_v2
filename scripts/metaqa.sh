@@ -47,6 +47,12 @@ MQ_N=${MQ_N:-150}
 MQ_SEED=${MQ_SEED:-7}
 MQ_FIRST=${MQ_FIRST-2r,5c}
 MQ_REST=${MQ_REST-}
+# MQ_SPLIT=dev (DESIGN 13.17): the same stages on the dev questions (MQ_DATA_dev), records in metaqa_dev, no gate,
+# no 13.14 report (runs/metaqa_summary.md is left as it is); the funnel, search and slot tables go to metaqa_dev_*.md
+MQ_SPLIT=${MQ_SPLIT:-test}
+MQ_RUN=$MQ_DATA; MQ_OUT=metaqa
+if [ "$MQ_SPLIT" = dev ]; then MQ_RUN=$MQ_DEV; MQ_OUT=metaqa_dev; MQ_SUB=${MQ_SUB:-metaqa_dev}; GATE_MODEL=""; fi
+MQ_CHAIN_CONDS=${MQ_CHAIN_CONDS:-5c}
 MQ_SUB=${MQ_SUB:-metaqa_test}
 GATE_SUB=${GATE_SUB:-metaqa_gate}
 GATE_N=${GATE_N:-34}
@@ -164,7 +170,7 @@ print('ok' if index_size(sys.argv[2]) == len(c) else 'stale')" "$MQ_ROOT/wikimov
 
 mq_sample () {   # model: its test questions (no model call); every model gets the same ones
   local t; t=$(tag_of "$1")
-  "$PY" scripts/run_trainkb.py --data-dir "$MQ_DATA" --ref-data-dir "$MQ_DATA/ref" --out "$RUNS_DIR/$t/$MQ_SUB" \
+  "$PY" scripts/run_trainkb.py --data-dir "$MQ_RUN" --ref-data-dir "$MQ_RUN/ref" --out "$RUNS_DIR/$t/$MQ_SUB" \
       --model "$1" --n "$MQ_N" --seed "$MQ_SEED" --cats NP,NA,NB,NN --judge-candidates "$JUDGE_CANDIDATES" \
       --unfiltered --exclude-seeds "" --heldout-out "$RUNS_DIR/$t/$MQ_SUB/$LIST" --plan-only --min-heldout "$MQ_N" 2>&1 \
     | grep --line-buffered -E "^\[(select|heldout|error|warn)\]|Traceback|Error"
@@ -197,7 +203,7 @@ gate_stage () {
 
 mq_run () {   # model conditions
   local m=$1 c=$2 t; t=$(tag_of "$m")
-  "$PY" scripts/run_trainkb.py --data-dir "$MQ_DATA" --ref-data-dir "$MQ_DATA/ref" --out "$RUNS_DIR/$t/$MQ_SUB" \
+  "$PY" scripts/run_trainkb.py --data-dir "$MQ_RUN" --ref-data-dir "$MQ_RUN/ref" --out "$RUNS_DIR/$t/$MQ_SUB" \
       --model "$m" --base-url "http://localhost:$PORT/v1" --n "$MQ_N" --seed "$MQ_SEED" --cats NP,NA,NB,NN \
       --workers "$WORKERS" --save-messages --topk "$TOPK" --judge-candidates "$JUDGE_CANDIDATES" --free-writes \
       --unfiltered --exclude-seeds "" --only-qids "$RUNS_DIR/$t/$MQ_SUB/$LIST" \
@@ -223,18 +229,22 @@ report () {
   local dirs=() t w_all w_gap
   for t in "${TAGS[@]}"; do dirs+=("$RUNS_DIR/$t"); done
   echo; echo "################ [metaqa] REPORT"
+  if [ "$MQ_SPLIT" = dev ]; then
+    echo "[metaqa] MQ_SPLIT=dev: no 13.14 report (scripts/generic_report.py reads these records)"
+  else
   "$PY" scripts/metaqa_report.py "${dirs[@]}" --data-dir "$MQ_DATA" --main "$(tag_of "$MAIN_MODEL")" --sub "$MQ_SUB" \
       --list "$LIST" --gate-sub "$GATE_SUB" --gate-model "${GATE_MODEL:+$(tag_of "$GATE_MODEL")}" --gate-min "$GATE_MIN" \
       ${1:+--gate-only} --out "$RUNS_DIR/metaqa_summary.md" || echo "[metaqa] metaqa_report.py failed"
+  fi
   if [ "${1:-}" != "gate-only" ]; then
     w_all=$("$PY" -c "import json,sys; w=json.load(open(sys.argv[1]))['weights']; print(','.join(str(w[c]) for c in ('NP','NA','NB','NN')))" "$MQ_DATA/metaqa_stats.json")
     w_gap=${w_all#*,}
-    echo; echo "################ [metaqa] FUNNEL, SEARCHES, SLOTS (test questions; MetaQA's weights $w_all)"
-    "$PY" scripts/funnel.py "$RUNS_DIR" --sub "$MQ_SUB" --conds "$(fill_conds "5c${MQ_REST:+,$MQ_REST}")" --weights "$w_gap" \
-        --out "$RUNS_DIR/metaqa_funnel.md" || echo "[metaqa] funnel.py failed"
+    echo; echo "################ [metaqa] FUNNEL, SEARCHES, SLOTS ($MQ_SPLIT questions; MetaQA's weights $w_all)"
+    "$PY" scripts/funnel.py "$RUNS_DIR" --sub "$MQ_SUB" --conds "$(fill_conds "${MQ_FIRST}${MQ_REST:+,$MQ_REST}")" --weights "$w_gap" \
+        --out "$RUNS_DIR/${MQ_OUT}_funnel.md" || echo "[metaqa] funnel.py failed"
     "$PY" scripts/search_stats.py "$RUNS_DIR" --sub "$MQ_SUB" --conds "${MQ_FIRST}${MQ_REST:+,$MQ_REST}" --weights "$w_all" \
-        --out "$RUNS_DIR/metaqa_search.md" || echo "[metaqa] search_stats.py failed"
-    "$PY" scripts/chain_stats.py "$RUNS_DIR" --sub "$MQ_SUB" --conds 5c --out "$RUNS_DIR/metaqa_chain.md" \
+        --out "$RUNS_DIR/${MQ_OUT}_search.md" || echo "[metaqa] search_stats.py failed"
+    "$PY" scripts/chain_stats.py "$RUNS_DIR" --sub "$MQ_SUB" --conds "$MQ_CHAIN_CONDS" --out "$RUNS_DIR/${MQ_OUT}_chain.md" \
       || echo "[metaqa] chain_stats.py failed"
   fi
 }
@@ -242,7 +252,7 @@ report () {
 if [ -n "${REPORT_ONLY:-}" ]; then report; finish; exit 0; fi
 
 echo "[metaqa] prompts: $(grep -m1 -o 'PROMPT_VERSION = "[^"]*"' kbgap/prompts.py)   models: ${MODELS[*]}   gate: ${GATE_MODEL:-none}"
-echo "[metaqa] per category: the first $MQ_N of the seed-$MQ_SEED order of the prepared test questions; conditions: $MQ_FIRST${MQ_REST:+, then $MQ_REST}"
+echo "[metaqa] per category: the first $MQ_N of the seed-$MQ_SEED order of the prepared $MQ_SPLIT questions; conditions: $MQ_FIRST${MQ_REST:+, then $MQ_REST}"
 echo "[metaqa] data: $MQ_DATA (dev: $MQ_DEV), inputs: $MQ_ROOT, search: $MQ_ENCODER, budget $MQ_BUDGET_MIN min"
 "$PY" -c "from kbgap.prompts import CONDITIONS as C; import sys; sys.exit(0 if {'5c'} <= set(C) else 1)" \
   || { echo "[metaqa] kbgap/prompts.py has no 5c: git pull first"; exit 1; }
@@ -257,11 +267,11 @@ if failed_last; then finish; exit 1; fi
 stage "0d retriever server" start_retriever
 if failed_last; then finish; exit 1; fi
 for m in "${MODELS[@]}"; do
-  stage "0e $(tag_of "$m"): test questions" mq_sample "$m"
+  stage "0e $(tag_of "$m"): $MQ_SPLIT questions" mq_sample "$m"
   if failed_last; then echo "[metaqa] stop: see the [select] / [heldout] lines above"; finish; exit 1; fi
 done
 SELS=(); for m in "${MODELS[@]}"; do SELS+=("$RUNS_DIR/$(tag_of "$m")/$MQ_SUB/$LIST"); done
-stage "0f the same test questions for every model" "$PY" scripts/heldout_tools.py same "${SELS[@]}"
+stage "0f the same $MQ_SPLIT questions for every model" "$PY" scripts/heldout_tools.py same "${SELS[@]}"
 if failed_last; then finish; exit 1; fi
 if [ -n "${MQ_PREP_ONLY:-}" ]; then
   echo "[metaqa] MQ_PREP_ONLY=1: inputs, data and test questions are ready; stopping before the model stages"
@@ -295,9 +305,9 @@ for m in "${MODELS[@]}"; do
   if [ "$(left_min)" -lt 15 ]; then RESULTS+=("SKIPPED $t: time budget used up"); continue; fi
   if ! serve "$m"; then RESULTS+=("FAILED  $t: the model server did not start"); stop_llm; CUR=""; continue; fi
   echo "$(date '+%m-%d %H:%M')  metaqa  server: ${LLM_SETTINGS:-?}" >> "$RUNS_DIR/$t/$MQ_SUB/server.txt"
-  if [ -n "$MQ_FIRST" ]; then stage "2 $t: $MQ_FIRST on the test questions" mq_run "$m" "$MQ_FIRST"; fi
+  if [ -n "$MQ_FIRST" ]; then stage "2 $t: $MQ_FIRST on the $MQ_SPLIT questions" mq_run "$m" "$MQ_FIRST"; fi
   if [ -n "$MQ_REST" ]; then
-    if [ "$(left_min)" -ge 10 ]; then stage "2 $t: $MQ_REST on the test questions" mq_run "$m" "$MQ_REST"
+    if [ "$(left_min)" -ge 10 ]; then stage "2 $t: $MQ_REST on the $MQ_SPLIT questions" mq_run "$m" "$MQ_REST"
     else RESULTS+=("SKIPPED $t: $MQ_REST (time budget used up)"); fi
   fi
   [ "$m" != "$MAIN_MODEL" ] && { stop_llm; CUR=""; }

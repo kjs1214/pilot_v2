@@ -14,7 +14,7 @@ Each rung changes exactly one thing relative to the previous one:
 from __future__ import annotations
 
 # Bump whenever a prompt or tool description changes; recorded with every episode.
-PROMPT_VERSION = "v5.16"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); v5.14: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11); v5.15: adds 5c 5cn, the chain with kb_chain as the only tool (others unchanged; DESIGN 13.13); this version: adds 2d sa 5cg 5ck 5cv, what in 5c makes the difference (others unchanged, 5c included; DESIGN 13.15)
+PROMPT_VERSION = "v5.17"   # v3.1: 3h hint; v3.2: 2a 2b 2r 0s; v4: two-phase k*; v5: s0 s1 s2, search doc follows the retriever; v5.1: adds s0v; v5.2: adds 0f 2f 2k; v5.3: adds 0h; v5.4: adds 0p; v5.5: adds 2s 2r2 2k2 2n 0n; v5.6: adds 0e 0o 2o 2xt 2kt 2rt; v5.7: adds 2ka 2ra (others unchanged); 5.8: no prompt changes (scripts/inside.sh); 5.9: no prompt changes (stage 6 of scripts/inside.sh); 5.9.1: no prompt changes (whole conversations batched again); v5.10: adds 4 4u 4p and the fill prompt (scripts/fill.sh); v5.11: adds 4un (others unchanged; scripts/verify4u.sh); v5.12: adds 4ug 4uv 4ugv, the oracle ladder of 4u (others unchanged; scripts/baselines.sh); v5.13: adds 4ung (4un + the gold names; others unchanged); v5.14: adds 5s 5sn, the question as a chain of KB slots with variables (others unchanged; DESIGN 13.11); v5.15: adds 5c 5cn, the chain with kb_chain as the only tool (others unchanged; DESIGN 13.13); this version: adds 2d sa 5cg 5ck 5cv, what in 5c makes the difference (others unchanged, 5c included; DESIGN 13.15)
 
 CONDITIONS = {
     "0":  dict(search=False, add=None,        gap=False, hint=False, full_kb=True),
@@ -342,14 +342,20 @@ FILL_SYSTEM = "You read passages to find one fact. Use only what the passages sa
 FILL_ASK = "Which passage gives the"          # the line after the passages starts with this (kbgap/oracle.py)
 
 
-def fill_messages(s: str, r: str, passages) -> list[dict]:
-    """passages: [(passage id, text)]."""
+# 5cx (DESIGN 13.17): the question to the reader does not put the relation name into an English phrase
+# ("the director of X" is a phrase, "the directed of X" is not): it points at the ? of the fact wanted.
+FILL_ASK_GENERIC = FILL_ASK + " value that stands for ? in the fact wanted? It may be said in other words.\n"
+
+
+def fill_messages(s: str, r: str, passages, generic: bool = False) -> list[dict]:
+    """passages: [(passage id, text)]. generic (5cx): the ask names no relation, see FILL_ASK_GENERIC."""
     body = "\n\n".join(f"[P{pid}] {text}" for pid, text in passages)
+    ask = FILL_ASK_GENERIC if generic else f"{FILL_ASK} {r} of {s}? It may be said in other words.\n"
     return [
         {"role": "system", "content": FILL_SYSTEM},
         {"role": "user", "content": (
             f"Fact wanted: {s} | {r} | ?\n\nPassages:\n{body}\n\n"
-            f"{FILL_ASK} {r} of {s}? It may be said in other words.\n"
+            f"{ask}"
             "If a passage gives it, quote the words that say it, then end your reply with\n"
             '<found>{"passage_id": "P123", "value": "..."}</found>\n'
             "where passage_id is the id of that passage and value is the answer as a short phrase copied from it "
@@ -614,6 +620,14 @@ CONDITIONS.update({
     "5ck": dict(CONDITIONS["5c"], fill_nokb=True),
     "5cv": dict(CONDITIONS["5c"], verify=True),
 })
+# DESIGN 13.17 (v5.17): 5c with nothing written for one dataset's relations. The agent's prompt and tool are 5c's.
+#   5cx: (1) a relation the agent writes is matched to the KB's by its name only (no paraphrase table, REL_SYNONYMS);
+#        (2) the searches of a fill are "subject relation" and the subject alone (no question sentence per relation,
+#        REL_QUESTION, and no "What is the <relation> of <subject>?"); (3) the reader is asked for the ? of the fact
+#        wanted (FILL_ASK_GENERIC), not for "the <relation> of <subject>". What the method takes from a KB is then
+#        its triples and the list of its relation names. 5cx - 5c is what the dataset-specific parts add.
+CONDITIONS["5cx"] = dict(CONDITIONS["5c"], generic=True)
+GENERIC = ["5cx"]
 DECOMPOSE = (" In your first message, before its tool call, break the question into sub-questions that each ask for "
              "one fact and write them in order as a numbered list inside <plan>...</plan>, for example <plan>1. Which "
              "company makes Product X? 2. In which city is #1 based?</plan> (#1 stands for the answer to "
@@ -630,6 +644,7 @@ assert RULES["5c"].count(_CHAIN_KB_SENTENCE) == 1
 RULES["5cg"] = RULES["5c"]
 RULES["5ck"] = RULES["5c"].replace(_CHAIN_KB_SENTENCE, _CHAIN_TEXT_SENTENCE)
 RULES["5cv"] = RULES["5c"]
+RULES["5cx"] = RULES["5c"]
 _CHAIN_DOC_KB = ("Each slot is answered from the KB, or looked up in Wikipedia passages and added to the KB when "
                  "the KB lacks it, and its variable is bound to the value found.")
 assert TOOL_DOCS["kb_chain"].count(_CHAIN_DOC_KB) == 1
