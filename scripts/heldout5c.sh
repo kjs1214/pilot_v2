@@ -56,6 +56,15 @@ GATE_MIN=${GATE_MIN:-0.5}
 UNF_SEED=${UNF_SEED:-7}
 HO_BUDGET_MIN=${HO_BUDGET_MIN:-720}
 HO_RESERVE_MIN=${HO_RESERVE_MIN:-30}
+# Switches for other question sets that reuse these stages (scripts/scope.sh, DESIGN 13.20); the defaults are
+# the held-out run of 13.13. HO_OUT: prefix of the report files. HO_REPORT=0: no 13.13 report (another report
+# reads the records). HO_EXTRA_SEEN: more record folders whose questions the new list must not contain.
+HO_OUT=${HO_OUT:-heldout}
+HO_REPORT=${HO_REPORT:-1}
+HO_EXTRA_SEEN=${HO_EXTRA_SEEN:-}
+HO_CHAIN_CONDS=${HO_CHAIN_CONDS:-5c,5cn}
+HO_SEARCH_CONDS=${HO_SEARCH_CONDS:-2r,4un,4ung,5c,5cn}
+HO_FUNNEL_CONDS=${HO_FUNNEL_CONDS:-4un,5c,5cn}
 USED="$RUNS_DIR/heldout_used_qids.json"
 LIST=heldout_list.json
 export TOPK=${RQ_TOPK:-3} FREE_WRITES=1 JUDGE_CANDIDATES=${RQ_JUDGE_CANDIDATES:-6}
@@ -107,7 +116,7 @@ heldout_sample () {   # model: its held-out questions (no model call); every mod
   rc=${PIPESTATUS[0]}
   [ "$rc" = 0 ] || return "$rc"
   for m2 in "${TAGS[@]}"; do     # every question these runs used is in their selections (baselines: episodes)
-    for d in trainkb "$SEEN_SUB" "$GATE_SUB"; do old+=("$RUNS_DIR/$m2/$d/selection.jsonl"); done
+    for d in trainkb "$SEEN_SUB" "$GATE_SUB" $HO_EXTRA_SEEN; do old+=("$RUNS_DIR/$m2/$d/selection.jsonl"); done
     for d in baselines baselines_unfiltered; do old+=("$RUNS_DIR/$m2/$d/episodes.jsonl"); done
   done
   "$PY" scripts/heldout_tools.py overlap "$RUNS_DIR/$t/$HO_SUB/$LIST" "${old[@]}"
@@ -158,23 +167,28 @@ finish () {
   printf '%s\n' "${RESULTS[@]+"${RESULTS[@]}"}"
   local el=$(( $(date +%s) - T_START ))
   echo "[heldout] this script ran $(( el / 60 )) min (about $(awk -v s="$el" 'BEGIN { printf "%.1f", s / 3600 * 1.85 }') credits at 1.85 per hour)"
-  echo "[heldout] log: $H_LOG   report: $RUNS_DIR/heldout_summary.md"
+  if [ "$HO_REPORT" = 1 ]; then echo "[heldout] log: $H_LOG   report: $RUNS_DIR/heldout_summary.md"
+  else echo "[heldout] log: $H_LOG   tables: $RUNS_DIR/${HO_OUT}_chain.md, ${HO_OUT}_search.md, ${HO_OUT}_funnel.md"; fi
 }
 
 report () {
   local dirs=() t
   for t in "${TAGS[@]}"; do dirs+=("$RUNS_DIR/$t"); done
   echo; echo "################ [heldout] REPORT"
+  if [ "$HO_REPORT" = 1 ]; then
   "$PY" scripts/heldout_report.py "${dirs[@]}" --main "$(tag_of "$MAIN_MODEL")" --sub "$HO_SUB" --list "$LIST" --seen-sub "$SEEN_SUB" \
       --gate-sub "$GATE_SUB" --gate-model "${GATE_MODEL:+$(tag_of "$GATE_MODEL")}" --gate-min "$GATE_MIN" \
       ${1:+--gate-only} --out "$RUNS_DIR/heldout_summary.md" || echo "[heldout] heldout_report.py failed"
+  else
+    echo "[heldout] HO_REPORT=0: no 13.13 report for $HO_SUB (runs/heldout_summary.md is left as it is)"
+  fi
   if [ "${1:-}" != "gate-only" ]; then
     echo; echo "################ [heldout] SLOTS, SEARCHES, FUNNEL (held-out questions)"
-    "$PY" scripts/chain_stats.py "$RUNS_DIR" --sub "$HO_SUB" --conds 5c,5cn --out "$RUNS_DIR/heldout_chain.md" \
+    "$PY" scripts/chain_stats.py "$RUNS_DIR" --sub "$HO_SUB" --conds "$HO_CHAIN_CONDS" --out "$RUNS_DIR/${HO_OUT}_chain.md" \
       || echo "[heldout] chain_stats.py failed"
-    "$PY" scripts/search_stats.py "$RUNS_DIR" --sub "$HO_SUB" --conds 2r,4un,4ung,5c,5cn \
-        --out "$RUNS_DIR/heldout_search.md" || echo "[heldout] search_stats.py failed"
-    "$PY" scripts/funnel.py "$RUNS_DIR" --sub "$HO_SUB" --conds 4un,5c,5cn --out "$RUNS_DIR/heldout_funnel.md" \
+    "$PY" scripts/search_stats.py "$RUNS_DIR" --sub "$HO_SUB" --conds "$HO_SEARCH_CONDS" \
+        --out "$RUNS_DIR/${HO_OUT}_search.md" || echo "[heldout] search_stats.py failed"
+    "$PY" scripts/funnel.py "$RUNS_DIR" --sub "$HO_SUB" --conds "$HO_FUNNEL_CONDS" --out "$RUNS_DIR/${HO_OUT}_funnel.md" \
       || echo "[heldout] funnel.py failed"
   fi
 }

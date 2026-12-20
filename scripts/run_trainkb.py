@@ -28,6 +28,10 @@ judged to state the facts or the full KB is answered right (a design check: does
 Use its own --out; the candidate passages stand in for the judged ones in stated_pids. --offset K skips the first K
 of each category's order and --exclude-used FILE the questions any earlier run used (scripts/heldout5c.sh: the
 first 150 unused questions after position 150, which no run has looked at).
+
+Thinking mode (scripts/think.sh, DESIGN 13.23): --thinking instead of --no-thinking, in its own --out (a copy of the
+selection and of the list of the run it repeats, with --existing-only --only-qids): the same questions, the same
+conditions, the model's thinking switched on.
 """
 import argparse
 import dataclasses
@@ -270,6 +274,8 @@ def stage2(ws, ref_kb, llm, side, args, selected):
                  retriever=type(ws.search).__name__, kb="train-only", cat=row["cat"],
                  x_status=row["x_status"], d_status=row["d_status"], title0=inst.title0, title1=inst.title1,
                  t1=list(inst.t1), t2=list(inst.t2))
+        if args.think:
+            r["thinking"] = dict(args.think)
         return r
 
     t0, n, failed, skipped = time.time(), 0, 0, 0
@@ -310,6 +316,15 @@ def main():
     ap.add_argument("--base-url", default="http://localhost:8000/v1")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", "EMPTY"))
     ap.add_argument("--no-thinking", action="store_true")
+    ap.add_argument("--thinking", action="store_true",
+                    help="thinking mode on for the agent's model calls (scripts/think.sh, DESIGN 13.23): the settings "
+                         "below, the thoughts cut off every output; one line per call in <out>/think_calls.jsonl")
+    ap.add_argument("--think-temperature", type=float, default=float(os.environ.get("THINK_TEMPERATURE", 0.6)))
+    ap.add_argument("--think-top-p", type=float, default=float(os.environ.get("THINK_TOP_P", 0.95)))
+    ap.add_argument("--think-top-k", type=int, default=int(os.environ.get("THINK_TOP_K", 20)))
+    ap.add_argument("--think-max-tokens", type=int, default=int(os.environ.get("THINK_MAX_TOKENS", 4096)),
+                    help="thoughts and reply of one model call")
+    ap.add_argument("--think-seed", type=int, default=int(os.environ.get("THINK_SEED", 0)))
     ap.add_argument("--max-tokens", type=int, default=768)
     ap.add_argument("--n", type=int, default=300, help="questions per category")
     ap.add_argument("--cats", default="NP,NA,NN")
@@ -348,6 +363,12 @@ def main():
                     help="with --unfiltered: JSON file {'qids': [...]} of questions earlier runs used; after --offset, "
                          "these are skipped too (scripts/heldout_tools.py used)")
     args = ap.parse_args()
+    if args.thinking and args.no_thinking:
+        raise SystemExit("--thinking and --no-thinking exclude each other")
+    args.think = None
+    if args.thinking:
+        args.think = dict(temperature=args.think_temperature, top_p=args.think_top_p, top_k=args.think_top_k,
+                          max_tokens=args.think_max_tokens, seed=args.think_seed)
     if (args.offset or args.exclude_used) and not args.unfiltered:
         raise SystemExit("--offset and --exclude-used need --unfiltered")
     args.used = set()
@@ -381,8 +402,14 @@ def main():
         llm, args.model = OracleLLM(), "oracle"
     else:
         from kbgap.llm import ChatLLM
-        llm = ChatLLM(args.model, args.base_url, args.api_key, max_tokens=args.max_tokens,
-                      no_thinking=args.no_thinking)
+        if args.think:
+            # a call may write thousands of tokens of thoughts: a longer time limit per call than the other runs
+            llm = ChatLLM(args.model, args.base_url, args.api_key, max_tokens=args.max_tokens, timeout=900.0,
+                          thinking=dict(args.think, log=os.path.join(args.out, "think_calls.jsonl")))
+            print(f"[select] thinking mode ON for the agent's calls: {args.think}", flush=True)
+        else:
+            llm = ChatLLM(args.model, args.base_url, args.api_key, max_tokens=args.max_tokens,
+                          no_thinking=args.no_thinking)
     print(f"[select] train-only KB: {len(ws.kb.triples):,} triples; reference KB (selection check only): "
           f"{len(ref_kb.triples):,} triples", flush=True)
     selected = stage1(ws, ref_kb, llm, side, args)

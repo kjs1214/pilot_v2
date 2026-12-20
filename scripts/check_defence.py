@@ -180,6 +180,12 @@ def main():
     check(qs and all("What is the" not in q and "Who " not in q for q in qs) and len(qs) <= 2,
           "5cx: no question sentence among the searches, two at most")
 
+    # 2 (DESIGN 13.20): the plain agent is 2r without the sentence that sends it back to the KB
+    p2, p2r = system_prompt("2", ["director"], None), system_prompt("2r", ["director"], None)
+    from kbgap.prompts import BACK_SENTENCE
+    check(tools_for("2") == tools_for("2r") and p2 != p2r and p2r.replace(" " + BACK_SENTENCE, "") == p2
+          and "go back to the KB" not in p2, "2 is 2r without the sentence \"go back to the KB\" (nothing else differs)")
+
     # 2d: the plan
     plan = ("<plan>1. Who directed Film X? 2. What is the nationality of #1?</plan>\n"
             + act("kb_lookup", entity="Film X"))

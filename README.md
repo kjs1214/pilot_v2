@@ -222,6 +222,10 @@ bash scripts/heldout5c.sh    # 5c·5cn을 새 무필터 문항에서: phi-4 관�
 bash scripts/metaqa.sh       # 두 번째 데이터셋 MetaQA 2홉에서 5c 대 2r: 데이터·인덱스를 만들고, phi-4 관문, 네 모델 → metaqa_summary.md
 bash scripts/defence.sh      # 방어 실험(13.15): 2Wiki 새 문항 571개에 2d sa 5cg 5ck 5cv, MetaQA에 2r 5c 4ung 2d sa → defence_summary.md
 bash scripts/generic.sh      # 전용 부품 뺀 5c(13.17, 5cx): 2Wiki 새 문항 571개에 5cx, MetaQA dev에 2r 5c 5cx → generic_summary.md
+bash scripts/scope.sh        # 결과가 닿는 범위(13.20): 조건 2(2r에서 한 문장 뺀 에이전트)를 2Wiki·MetaQA에, 준비 단계가 뺀 2Wiki 사슬 문항에 2r·5cx·2 → scope_summary.md
+bash scripts/think.sh        # thinking을 켠 확인(13.23 T): Qwen3 두 모델, 같은 571문항에 2r 5cx 2 (설정은 scripts/env.sh의 THINK_*) → think_summary.md
+bash scripts/public571.sh    # 공개 방법을 같은 571문항에서(13.23 P): Search-R1 루프·체크포인트, GoG, DoM, MIGRES → public_summary.md
+bash scripts/away.sh         # 위 셋을 한 번에: scope → think → public571 (AW_PARTS=STP), 끝에 세 보고서의 판정 부분
 ```
 
 끝난 에피소드는 건너뛰므로 같은 명령으로 이어 돌릴 수 있고, 한 단계가 실패해도 다음 단계로 간다. 기록을 쓰는 도중에 Job이 끊겨 마지막 줄이 잘렸으면, 다음 실행이 그 줄을 버리고 그 문항을 다시 돌린다(로그에 `[warn]`으로 찍힌다).

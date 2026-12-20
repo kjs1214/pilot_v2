@@ -8,7 +8,8 @@ python scripts/run_baselines.py --method gog --src-root $WORK/baselines_src \
              MIGRES_NLI=on, B:migres+nli and B:migres+kb+nli), gog, dom,
              sr1-repro (the released checkpoint on a FlashRAG 2Wiki dev sample: the environment check)
   questions  the first --n per category of the held-out list of every run in --question-runs (default: --run-dir),
-             or of --questions-file (a selection-like file, e.g. the unfiltered sample)
+             or of --questions-file (a selection-like file, e.g. the unfiltered sample); with --only-qids LIST,
+             exactly the questions of that list (scripts/public571.sh)
   records    <run-dir>/baselines/episodes.jsonl (our episode format; scripts/rescore.py scores them) and
              <run-dir>/baselines/<method>.traces.jsonl. Finished questions are skipped, so the same command
              continues an interrupted run; --retry-failed runs the failed ones again.
@@ -37,6 +38,10 @@ def main():
     ap.add_argument("--question-runs", nargs="*", default=None,
                     help="run dirs whose held-out lists give the questions (default: --run-dir)")
     ap.add_argument("--questions-file", default=None, help="a selection-like jsonl instead of the held-out lists")
+    ap.add_argument("--only-qids", default=None,
+                    help="with --questions-file: a JSON list ({'qids': [...]}, e.g. heldout_list.json); exactly these "
+                         "questions are run, in its order, and the run stops if the file lacks one of them "
+                         "(scripts/public571.sh: the questions 2r, 5c and 5cx ran on)")
     ap.add_argument("--out-dir", default=None, help="default: <run-dir>/baselines")
     ap.add_argument("--model", required=True, help="served model name")
     ap.add_argument("--tokenizer", default=None, help="sr1: tokenizer to build the prompt with (default --model)")
@@ -57,7 +62,7 @@ def main():
     root = os.path.abspath(os.path.join(a.src_root, SRC[a.method]))
     if not os.path.isdir(root):
         raise SystemExit(f"[baselines] no clone at {root}: run scripts/baselines_fetch.sh")
-    for attr in ("data_dir", "ref_data_dir", "run_dir", "out_dir", "questions_file", "flashrag"):
+    for attr in ("data_dir", "ref_data_dir", "run_dir", "out_dir", "questions_file", "only_qids", "flashrag"):
         v = getattr(a, attr)
         if v:
             setattr(a, attr, os.path.abspath(v))
@@ -78,8 +83,10 @@ def main():
 
     env = common.Env(a.data_dir, a.ref_data_dir)
     cats = [c.strip() for c in a.cats.split(",") if c.strip()]
+    if a.only_qids and not a.questions_file:
+        raise SystemExit("[baselines] --only-qids needs --questions-file")
     if a.questions_file:
-        questions = common.listed_questions(env, a.questions_file, a.n, cats)
+        questions = common.listed_questions(env, a.questions_file, a.n, cats, a.only_qids)
     else:
         questions, seen = [], set()
         for rd in a.question_runs:

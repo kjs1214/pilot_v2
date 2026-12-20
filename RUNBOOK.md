@@ -831,3 +831,45 @@ bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/nul
 ```bash
 bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/generic.sh'
 ```
+
+### 결과가 닿는 범위: `scripts/scope.sh` (프롬프트 v5.17 그대로, 새 조건 없음)
+
+두 가지를 잰다. (1) 2r에서 "KB로 돌아가라" 한 문장을 뺀 에이전트(조건 `2`)가 빈칸 문항에서 얼마나 내려가나: 2Wiki 새 문항 571개, MetaQA test 600·dev 600. (2) 지금까지의 2Wiki 결과는 모두 `prepare_trainkb.py`가 남긴 문항(KB가 헷갈리게 하지 않고, 두 사실 모두 주어와 값이 함께 나오는 문단이 있음)에서 나왔다. 거기서 **빠진** 사슬 문항에서도 `5cx − 2r`이 남는가.
+
+- A: 2Wiki 571문항에 `2`(2r·5c·5cx 기록은 건너뜀).
+- B: MetaQA test와 dev에 `2`. 13.14의 보고서 `metaqa_summary.md`의 판정은 바뀌지 않는다.
+- C0: `scripts/prepare_rejected.py`가 기존 `data_wiki18_trainkb`의 KB·질문·코퍼스로 같은 점검을 다시 해서, 빠진 문항을 `data_wiki18_trainkb_rej`에 만든다(wiki-18을 한 번 훑는다, CPU). 준비된 문항이 기존 데이터와 다르게 나오면(1% 초과) 아무것도 쓰지 않고 멈추고, C는 돌지 않는다.
+- C: 빠진 문항을 갈래마다 150개(이전 실행이 건드리지 않은 것)까지, `2r`·`5cx` 먼저, 그다음 `2`. 기록은 `runs/<모델>-w18/trainkb_rejected/`.
+- 보고서 `runs/scope_summary.md`: 0절이 "사슬 문항 중 몇 개가 준비 단계에서 빠졌나", 3절이 준비된 문항과 빠진 문항을 문항 수로 가중해 합친 값, 마지막 절이 13.20의 읽기.
+- 약 7시간, 크레딧 12~14. 끊기면 같은 명령으로 이어 간다. `SC_PARTS=AB`처럼 일부만 돌릴 수 있다. 서버에서 `DRY=1`은 쓰지 않는다.
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/scope.sh'
+```
+
+### 한 번에 올리고 자리를 비울 때: `scripts/away.sh` (프롬프트 v5.17 그대로, 새 조건 없음)
+
+세 Job을 차례로 돈다. 부분마다 스크립트·한도·로그·보고서가 따로 있고, 하나가 실패하거나 멈춰도 다음 것이 돈다. 끝난 에피소드는 건너뛰므로 끊기면 같은 명령으로 이어 간다.
+
+| 부분 | 스크립트 | 무엇 | 어림 |
+|---|---|---|---|
+| S | `scripts/scope.sh` | 위 절 그대로(13.20) | 약 7시간 |
+| T | `scripts/think.sh` | Qwen3 두 모델의 thinking을 **켜고** 571문항에 `2r`·`5cx`, 그다음 `2`(13.23 T) | 4~6시간(한도 9시간) |
+| P | `scripts/public571.sh` | 공개 방법(Search-R1 루프·체크포인트, GoG, DoM, MIGRES)을 같은 571문항에(13.23 P) | 15~20시간(한도 23시간) |
+
+- 순서는 `AW_PARTS`(기본 `STP`). `AW_PARTS=SP`면 thinking을 빼고, `AW_PARTS=P`면 그 부분만 돈다.
+- **thinking 설정은 `scripts/env.sh`의 `THINK_*`**: `THINK_TEMPERATURE=0.6`, `THINK_TOP_P=0.95`, `THINK_TOP_K=20`(Qwen3 모델 카드의 thinking 모드 값. 그 모드에서는 greedy를 쓰지 말라고 적혀 있다), `THINK_MAX_TOKENS=4096`(호출 하나의 생각 + 답), `THINK_SEED=0`. T 부분에만 적용되고 다른 실행은 전부 지금까지처럼 thinking을 끈다(`NO_THINKING=1`). 모델은 `TH_MODELS`(기본 `"Qwen/Qwen3-14B Qwen/Qwen3-32B"`), 조건은 `TH_FIRST`(`2r,5cx`)·`TH_REST`(`2`).
+- T의 기록은 `runs/<모델>-w18/trainkb_heldout_think/`(끈 기록 `trainkb_heldout`은 읽기만 한다). 생각은 출력에서 떼어 내고 대화에 남기지 않는다. 호출마다 한 줄이 `think_calls.jsonl`에 남는다(생각 길이, 잘렸는지, 토큰, 시간). 처음에 갈래당 2문항을 돌려 보고, 생각 블록이 있는 호출이 절반이 안 되거나 절반 넘게 생각 도중에 잘리면 그 부분만 멈춘다(그 기록은 `stopped_*`로 치워 둔다).
+- P의 기록은 `runs/<모델>-w18/baselines_heldout/`, 체크포인트는 `runs/searchr1-ckpt/baselines_heldout/`. 방법의 코드는 `scripts/baselines.sh` 때와 같은 고정 커밋·같은 어댑터다. 모델마다 남은 시간의 제 몫만 쓰므로 뒤 모델이 굶지 않고, 못 돈 것은 같은 명령이 이어서 돈다. `P_RETRY_FAILED=1`이면 실행 오류로 남은 문항을 다시 돈다.
+- 보고서: `runs/scope_summary.md`, `runs/think_summary.md`, `runs/public_summary.md`. Job 로그 맨 끝에 세 보고서의 판정 부분만 다시 모아 찍는다(`THE READINGS`). 그 부분을 보내면 된다.
+- 전체 26~33시간, 크레딧 50~60 안팎. 서버에서 `DRY=1`은 쓰지 않는다(이 스크립트가 거절한다). Job이 도는 동안 `/root/kbgap`에서 `git pull` 하지 않는다.
+
+```bash
+bash -c 'set -eo pipefail; export HOME=/root; cd /root; command -v git >/dev/null || (apt-get update -qq && apt-get install -y -qq git); [ -d kbgap/.git ] || git clone https://github.com/kjs1214/pilot_v2.git kbgap; cd kbgap; git pull -q --ff-only; bash scripts/away.sh'
+```
+
+보고서만 다시 찍기(GPU 불필요):
+
+```bash
+REPORT_ONLY=1 bash scripts/away.sh
+```

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -90,6 +91,8 @@ def main():
         inst = by_probe.get(m.group(1)) if m else None
         return oracle.chat(messages, meta={"inst": inst, "condition": "probe"}) if inst else "unknown"
 
+    think_n, think_lock = [0], threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -112,12 +115,27 @@ def main():
             n = int(self.headers.get("Content-Length", 0))
             req = json.loads(self.rfile.read(n) or b"{}")
             text = reply(req.get("messages", []))
+            finish, usage = "stop", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+            if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is True \
+                    and not os.environ.get("MOCK_THINK_OFF"):
+                # scripts/think.sh: a model that thinks first. MOCK_THINK_CUT=N: every Nth such reply runs out of
+                # tokens inside its thoughts (no reply), as a real one can at THINK_MAX_TOKENS. MOCK_THINK_OFF=1: a
+                # server on which the switch does nothing (the check of the first calls must stop the part).
+                with think_lock:
+                    think_n[0] += 1
+                    k = think_n[0]
+                cut = int(os.environ.get("MOCK_THINK_CUT", 0) or 0)
+                if cut and k % cut == 0:
+                    text, finish = "<think>\nLet me look at what the question needs and", "length"
+                else:
+                    text = "<think>\nThe question needs two facts. I will take them one at a time.\n</think>\n\n" + text
+                usage = {"prompt_tokens": 100, "completion_tokens": len(text) // 4, "total_tokens": 100 + len(text) // 4}
             self.send_json({
                 "id": "mock", "object": "chat.completion", "created": int(time.time()),
                 "model": req.get("model", a.name),
-                "choices": [{"index": 0, "finish_reason": "stop",
+                "choices": [{"index": 0, "finish_reason": finish,
                              "message": {"role": "assistant", "content": text}}],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "usage": usage,
             })
 
     ThreadingHTTPServer(("0.0.0.0", a.port), Handler).serve_forever()

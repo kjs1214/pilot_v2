@@ -23,6 +23,14 @@ export TP=${TP:-1}                                  # GPUs for the model (tensor
 export MAX_LEN=${MAX_LEN:-16384}
 export GPU_MEM=${GPU_MEM:-0.92}
 export NO_THINKING=${NO_THINKING:-1}                # 1: disable Qwen3-style <think> blocks
+# Thinking mode. Every result so far has it off (NO_THINKING=1, greedy decoding). scripts/think.sh (DESIGN 13.23)
+# repeats 2r / 5cx / 2 with it ON for the models that have the switch; these settings apply there and nowhere else.
+# They are the Qwen3 model card's for thinking mode, which advises against greedy decoding in that mode.
+export THINK_TEMPERATURE=${THINK_TEMPERATURE:-0.6}
+export THINK_TOP_P=${THINK_TOP_P:-0.95}
+export THINK_TOP_K=${THINK_TOP_K:-20}
+export THINK_MAX_TOKENS=${THINK_MAX_TOKENS:-4096}   # thoughts + reply of one model call (the other runs: 768, no thoughts)
+export THINK_SEED=${THINK_SEED:-0}
 export WORKERS=${WORKERS:-32}                       # concurrent episodes
 export TOPK=${TOPK:-5}                              # passages per search (Search-R1 standard: 3)
 export JUDGE_CANDIDATES=${JUDGE_CANDIDATES:-4}      # candidate source passages judged per fact at selection

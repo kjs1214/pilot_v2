@@ -30,7 +30,7 @@ OURS = ("2r", "4p", "4un", "4u")
 ORACLE = ("4ug", "4uv", "4ugv")
 NEW = ("5s", "5sn")     # the method: the question as a chain of KB slots with variables (DESIGN 13.11)
 METHODS = ("B:sr1", "B:sr1ckpt", "B:migres", "B:migres+nli", "B:migres+kb", "B:gog", "B:dom")
-NAMES = {"2r": "2r (search + go back to the KB)", "4p": "4p (named search, passages)", "4un": "4un (fill, no KB-only rule)",
+NAMES = {"2": "2 (the plain agent: KB lookup and search)", "2r": "2r (search + go back to the KB)", "4p": "4p (named search, passages)", "4un": "4un (fill, no KB-only rule)",
          "4u": "4u (fill procedure, not confirmed)", "4ug": "4u + gold names", "4uv": "4u + gold values", "4ugv": "4u + both",
          "4ung": "4un + gold names (unfiltered only)",
          "5s": "5s (slot chain with variables; may guess if a slot stays unbound)",

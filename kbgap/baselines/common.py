@@ -179,10 +179,20 @@ def heldout_questions(env: Env, run_dir: str, n_per_cat: int, cats=CATS, heldout
     return out
 
 
-def listed_questions(env: Env, path: str, n_per_cat: int, cats=CATS):
-    """Questions of a selection-like file (e.g. the unfiltered sample of run_trainkb.py --unfiltered)."""
+def listed_questions(env: Env, path: str, n_per_cat: int, cats=CATS, only_qids: str | None = None):
+    """Questions of a selection-like file (e.g. the unfiltered sample of run_trainkb.py --unfiltered).
+    only_qids: a JSON list ({"qids": [...]} or [...]): exactly those questions, in its order (the run stops if the
+    file or the data lacks one: another set of questions must never pass for the listed one)."""
+    rows = list(read_jsonl(path))
+    want = None
+    if only_qids:
+        with open(only_qids, encoding="utf-8") as f:
+            obj = json.load(f)
+        want = list(obj["qids"] if isinstance(obj, dict) else obj)
+        order = {q: i for i, q in enumerate(want)}
+        rows = sorted((s for s in rows if s["qid"] in order), key=lambda s: order[s["qid"]])
     out, count = [], {c: 0 for c in cats}
-    for s in read_jsonl(path):
+    for s in rows:
         if not s.get("accepted") or s["cat"] not in count or (n_per_cat and count[s["cat"]] >= n_per_cat):
             continue
         if (s["cat"], "R+") not in env.ws.instances.get(s["qid"], {}):
@@ -190,6 +200,9 @@ def listed_questions(env: Env, path: str, n_per_cat: int, cats=CATS):
         out.append((env.instance(s["qid"], s["cat"]), s))
         count[s["cat"]] += 1
     print(f"[baselines] questions from {path}: {count}", flush=True)
+    if want is not None and not n_per_cat and set(cats) >= set(CATS) and len(out) != len(want):
+        raise SystemExit(f"[baselines] {only_qids} lists {len(want)} questions but {len(out)} of them are in {path} "
+                         "and the data: not the same questions, nothing is run")
     return out
 
 
